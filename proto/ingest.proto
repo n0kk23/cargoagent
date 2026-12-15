@@ -1,0 +1,56 @@
+syntax = "proto3";
+
+package cargowatch.ingest.v1;
+
+import "google/protobuf/empty.proto";
+
+option go_package = "cargowatch/internal/ingest/v1;ingestv1";
+
+service Ingest {
+  // Records startup and periodic contact. The authenticated agent identifies its cluster.
+  rpc Ready(ReadyRequest) returns (google.protobuf.Empty);
+  // A batch can be retried unchanged with the same ID after reconnecting.
+  rpc Stream(stream Batch) returns (stream Receipt);
+}
+
+// Each collector process reports the single source it has initialized.
+message ReadyRequest {
+  string agent_version = 1;
+  string node_name = 2;
+  Source source = 3;
+  // The collector's configured interval between successful reports, in seconds.
+  int32 report_interval_seconds = 4;
+}
+
+enum Source {
+  SOURCE_UNSPECIFIED = 0;
+  SOURCE_KUBERNETES_AUDIT = 1;
+  SOURCE_TETRAGON = 2;
+  SOURCE_CILIUM_HUBBLE = 3;
+  // A CargoWatch Deployment environment transition, with literal values omitted.
+  SOURCE_KUBERNETES_DEPLOYMENT_CHANGE = 4;
+  // A reduced Kubernetes Pod snapshot carrying container image observations.
+  SOURCE_KUBERNETES_IMAGE_OBSERVATION = 5;
+  SOURCE_KUBERNETES_POD_SECURITY = 6;
+}
+
+message Batch {
+  // Canonical UUID, unique within the cluster for the lifetime of the batch.
+  string id = 1;
+  Source source = 2;
+  // Source-specific bytes. The receiver treats the contents as opaque.
+  bytes payload = 3;
+}
+
+// Receipt confirms that JetStream accepted the batch. Processing is asynchronous.
+message Receipt {
+  string id = 1;
+  bool duplicate = 2;
+}
+
+// Published only by the backend. Routing identifiers come from the registry
+// and the authenticated certificate rather than from batch fields.
+message AcceptedBatch {
+  string cluster_id = 1;
+  Batch batch = 2;
+}

@@ -1,0 +1,137 @@
+mod cli;
+mod deployment;
+mod grpc;
+mod hubble;
+mod image;
+mod ingest;
+mod pod_security;
+mod secret;
+mod tetragon;
+mod webhook;
+
+use std::io;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::Parser;
+use thiserror::Error;
+use tokio::sync::Notify;
+
+use cli::{Args, Input, InputError};
+use grpc::{GrpcError, GrpcPublisher};
+use ingest::delivery::{DeliveryError, Sender};
+use ingest::spool::Spool;
+
+#[derive(Debug, Error)]
+enum RunError {
+    #[error(transparent)]
+    Input(#[from] InputError),
+    #[error(transparent)]
+    Grpc(#[from] GrpcError),
+    #[error(transparent)]
+    Delivery(#[from] DeliveryError<GrpcError>),
+    #[error("could not open the disk queue: {0}")]
+    Spool(#[source] io::Error),
+    #[error("timed out delivering the audit import")]
+    ImportTimeout(#[from] tokio::time::error::Elapsed),
+    #[error("the queued audit batch could not be found")]
+    MissingBatch,
+    #[error("could not run the audit webhook")]
+    Webhook(#[from] io::Error),
+    #[error(transparent)]
+    Deployment(#[from] deployment::WatchError),
+    #[error(transparent)]
+    Image(#[from] image::WatchError),
+    #[error(transparent)]
+    PodSecurity(#[from] pod_security::WatchError),
+    #[error(transparent)]
+    Export(#[from] ingest::export::CollectError),
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let args = Args::parse();
+    tracing_subscriber::fmt()
+        .with_writer(io::stderr)
+        .with_target(false)
+        .init();
+
+    match run(args).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!(error = %error, "CargoWatch agent failed");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(mut args: Args) -> Result<(), RunError> {
+    let input = args.input()?;
+    let publisher =
+        GrpcPublisher::from_pem_files(args.endpoint.clone(), &args.ca, &args.cert, &args.key)?;
+    let spool = Spool::open(
+        args.spool_dir
+            .join(publisher.agent_id.to_string())
+            .join(input.spool_name()),
+        args.spool_max_bytes,
+        args.endpoint,
+    )
+    .await
+    .map_err(RunError::Spool)?;
+    let source = input.collector_source();
+    let sender = Arc::new(Sender::new(publisher.clone(), spool));
+    if let Input::File(batch) = input {
+        let timeout = Duration::from_secs(args.import_timeout_seconds);
+        let receipt = tokio::time::timeout(timeout, sender.import(batch.into()))
+            .await??
+            .ok_or(RunError::MissingBatch)?;
+        tracing::info!(batch_id = %receipt.batch_id, duplicate = receipt.duplicate, "Audit batch accepted");
+        return Ok(());
+    }
+
+    let node_name = match &input {
+        Input::WatchPodImages(node) | Input::WatchPodSecurity(node) => node.clone(),
+        _ => std::env::var("CARGOWATCH_NODE_NAME").unwrap_or_default(),
+    };
+    let ready = Arc::new(Notify::new());
+    let report = source.map(|source| {
+        let ready = Arc::clone(&ready);
+        tokio::spawn(async move {
+            ready.notified().await;
+            publisher
+                .report_ready(source, node_name, args.report_interval_seconds)
+                .await;
+        })
+    });
+    let replay_sender = Arc::clone(&sender);
+    let replay = tokio::spawn(async move { replay_sender.replay_forever().await });
+    let result = match input {
+        Input::File(_) => Ok(()),
+        Input::Webhook(address) => webhook::serve(address, sender, &ready)
+            .await
+            .map_err(RunError::from),
+        Input::WatchDeployments(namespaces) => deployment::watch(namespaces, &sender, &ready)
+            .await
+            .map_err(RunError::from),
+        Input::Hubble(path) => hubble::collect(&path, &sender, &ready)
+            .await
+            .map_err(RunError::from),
+        Input::WatchPodImages(node) => {
+            image::watch(&node, args.watch_kubelet_image_events, &sender, &ready)
+                .await
+                .map_err(RunError::from)
+        }
+        Input::WatchPodSecurity(node) => pod_security::watch(&node, &sender, &ready)
+            .await
+            .map_err(RunError::from),
+        Input::Tetragon(path) => tetragon::collect(&path, &sender, &ready)
+            .await
+            .map_err(RunError::from),
+    };
+    if let Some(report) = report {
+        report.abort();
+    }
+    replay.abort();
+    result
+}

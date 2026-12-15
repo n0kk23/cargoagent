@@ -1,0 +1,393 @@
+use std::error::Error as StdError;
+use std::future::Future;
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use thiserror::Error;
+use tokio::sync::Notify;
+use tokio::time::sleep;
+use uuid::Uuid;
+
+use super::batch::Batch;
+use super::spool::Spool;
+
+pub(crate) const REPLAY_INTERVAL: Duration = Duration::from_secs(5);
+pub(crate) const MAX_REPLAY_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+pub(crate) struct Receipt {
+    pub(crate) batch_id: Uuid,
+    pub(crate) duplicate: bool,
+}
+
+pub(crate) trait Publisher {
+    type Error: StdError + 'static;
+
+    fn publish(&self, batch: Batch) -> impl Future<Output = Result<Receipt, Self::Error>> + Send;
+}
+
+#[derive(Debug, Error)]
+pub(crate) enum SendError<B: StdError + 'static> {
+    #[error(transparent)]
+    Prepare(B),
+    #[error("could not queue the batch on disk: {0}")]
+    Spool(#[from] io::Error),
+}
+
+#[derive(Debug, Error)]
+pub(crate) enum DeliveryError<P: StdError + 'static> {
+    #[error(transparent)]
+    Publish(P),
+    #[error("receipt batch ID does not match")]
+    ReceiptMismatch,
+    #[error("could not access the disk queue: {0}")]
+    Spool(#[from] io::Error),
+}
+
+pub(crate) struct Sender<P> {
+    publisher: P,
+    spool: Spool,
+    queued: Notify,
+}
+
+impl<P: Publisher> Sender<P> {
+    pub(crate) fn new(publisher: P, spool: Spool) -> Self {
+        Self {
+            publisher,
+            spool,
+            queued: Notify::new(),
+        }
+    }
+
+    pub(crate) async fn send<T>(&self, event: T) -> Result<Uuid, SendError<T::Error>>
+    where
+        T: TryInto<Batch>,
+        T::Error: StdError + 'static,
+    {
+        let batch = Arc::new(event.try_into().map_err(SendError::Prepare)?);
+        let id = batch.id;
+        loop {
+            match self.spool.append(Arc::clone(&batch)).await {
+                Ok(()) => break,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+                    ) =>
+                {
+                    tracing::warn!(batch_id = %id, %error, "Disk queue is full; waiting for space");
+                    sleep(REPLAY_INTERVAL).await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        self.queued.notify_one();
+        Ok(id)
+    }
+
+    pub(crate) async fn flush(&self, id: Uuid) -> Result<Option<Receipt>, DeliveryError<P::Error>> {
+        while let Some(receipt) = self.deliver_next().await? {
+            if receipt.batch_id == id {
+                return Ok(Some(receipt));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) async fn import(
+        &self,
+        batch: Batch,
+    ) -> Result<Option<Receipt>, DeliveryError<P::Error>> {
+        let id = batch.id;
+        let batch = Arc::new(batch);
+        loop {
+            match self.spool.append(Arc::clone(&batch)).await {
+                Ok(()) => return self.flush(id).await,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+                    ) =>
+                {
+                    // A one-shot import owns the queue and has no background replay worker.
+                    if self.deliver_next().await?.is_none() {
+                        return Err(error.into());
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    async fn deliver_next(&self) -> Result<Option<Receipt>, DeliveryError<P::Error>> {
+        let Some(batch) = self.spool.front().await? else {
+            return Ok(None);
+        };
+        let id = batch.id;
+        let receipt = self
+            .publisher
+            .publish(batch)
+            .await
+            .map_err(DeliveryError::Publish)?;
+        if receipt.batch_id != id {
+            return Err(DeliveryError::ReceiptMismatch);
+        }
+        self.spool.acknowledge(id).await?;
+        tracing::debug!(batch_id = %id, duplicate = receipt.duplicate, "Queued batch accepted");
+        Ok(Some(receipt))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn replay(&self) -> bool {
+        loop {
+            match self.deliver_next().await {
+                Ok(Some(_)) => {}
+                Ok(None) => return true,
+                Err(_) => return false,
+            }
+        }
+    }
+
+    pub(crate) async fn replay_forever(&self) {
+        let mut retry_delay = REPLAY_INTERVAL;
+        loop {
+            match self.deliver_next().await {
+                Ok(Some(_)) => retry_delay = REPLAY_INTERVAL,
+                Ok(None) => {
+                    retry_delay = REPLAY_INTERVAL;
+                    tokio::select! {
+                        () = self.queued.notified() => {},
+                        () = sleep(REPLAY_INTERVAL) => {},
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, retry_seconds = retry_delay.as_secs(), "Queued batch delivery failed");
+                    sleep(retry_delay).await;
+                    retry_delay = (retry_delay * 2).min(MAX_REPLAY_INTERVAL);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+    use std::future::ready;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::ingest::audit::AuditBatch;
+    use crate::ingest::batch::MAX_PAYLOAD_BYTES;
+    use crate::ingest::spool::TEST_SPOOL_LIMIT_BYTES;
+
+    struct PublisherStub(Uuid);
+
+    #[derive(Default)]
+    struct RecordingPublisher(Mutex<Vec<Uuid>>);
+
+    impl Publisher for RecordingPublisher {
+        type Error = io::Error;
+
+        fn publish(
+            &self,
+            batch: Batch,
+        ) -> impl Future<Output = Result<Receipt, Self::Error>> + Send {
+            ready(
+                self.0
+                    .lock()
+                    .map_err(|_| io::Error::other("recording lock poisoned"))
+                    .map(|mut ids| {
+                        ids.push(batch.id);
+                        Receipt {
+                            batch_id: batch.id,
+                            duplicate: false,
+                        }
+                    }),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn test_one_shot_import_drains_a_full_spool() -> Result<(), Box<dyn StdError>> {
+        // Room for one maximum-sized payload and its header, in bytes.
+        const SINGLE_BATCH_QUEUE_BYTES: u64 = MAX_PAYLOAD_BYTES as u64 + 64;
+        let directory = tempfile::tempdir()?;
+        let sender = Sender::new(
+            RecordingPublisher::default(),
+            Spool::open(
+                directory.path().join("spool"),
+                SINGLE_BATCH_QUEUE_BYTES,
+                "test".into(),
+            )
+            .await?,
+        );
+        let older = Uuid::from_u128(1);
+        let newer = Uuid::from_u128(2);
+        let payload = vec![b'a'; MAX_PAYLOAD_BYTES];
+        sender
+            .send(AuditBatch::new(older, payload.clone())?)
+            .await?;
+        let receipt = sender
+            .import(AuditBatch::new(newer, payload)?.into())
+            .await?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        assert_eq!(receipt.batch_id, newer);
+        assert_eq!(
+            sender
+                .publisher
+                .0
+                .into_inner()
+                .map_err(|_| io::Error::other("recording lock poisoned"))?,
+            [older, newer],
+        );
+        assert!(sender.spool.front().await?.is_none());
+        Ok(())
+    }
+
+    impl Publisher for PublisherStub {
+        type Error = Infallible;
+
+        fn publish(
+            &self,
+            _batch: Batch,
+        ) -> impl Future<Output = Result<Receipt, Self::Error>> + Send {
+            ready(Ok(Receipt {
+                batch_id: self.0,
+                duplicate: true,
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_accepts_a_matching_receipt_and_rejects_a_mismatch()
+    -> Result<(), Box<dyn StdError>> {
+        let mut rng = fastrand::Rng::with_seed(1);
+        let id = Uuid::from_u128(rng.u128(1..));
+        let payload = vec![rng.u8(..)];
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("spool");
+        let sender = Sender::new(
+            PublisherStub(Uuid::nil()),
+            Spool::open(path.clone(), TEST_SPOOL_LIMIT_BYTES, "test".into()).await?,
+        );
+        let batch = AuditBatch::new(id, payload)?;
+        assert_eq!(sender.send(batch).await?, id);
+        assert!(matches!(
+            sender.flush(id).await,
+            Err(DeliveryError::ReceiptMismatch)
+        ));
+        drop(sender);
+
+        let sender = Sender::new(
+            PublisherStub(id),
+            Spool::open(path, TEST_SPOOL_LIMIT_BYTES, "test".into()).await?,
+        );
+        let receipt = sender
+            .flush(id)
+            .await?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        assert_eq!(receipt.batch_id, id);
+        assert!(receipt.duplicate);
+        assert!(sender.flush(id).await?.is_none());
+        Ok(())
+    }
+
+    struct RecoveringPublisher {
+        available: AtomicBool,
+        observed: Notify,
+    }
+
+    impl Publisher for RecoveringPublisher {
+        type Error = io::Error;
+
+        fn publish(
+            &self,
+            batch: Batch,
+        ) -> impl Future<Output = Result<Receipt, Self::Error>> + Send {
+            assert_eq!(batch.payload, b"persisted audit");
+            let result = if self.available.load(Ordering::Relaxed) {
+                Ok(Receipt {
+                    batch_id: batch.id,
+                    duplicate: false,
+                })
+            } else {
+                Err(io::ErrorKind::ConnectionRefused.into())
+            };
+            self.observed.notify_one();
+            ready(result)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_replays_a_failed_delivery_after_reopening_the_queue()
+    -> Result<(), Box<dyn StdError>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("spool");
+        let id = Uuid::from_u128(1);
+        let sender = Sender::new(
+            RecoveringPublisher {
+                available: AtomicBool::new(false),
+                observed: Notify::new(),
+            },
+            Spool::open(path.clone(), TEST_SPOOL_LIMIT_BYTES, "test".into()).await?,
+        );
+        sender
+            .send(AuditBatch::new(id, b"persisted audit".to_vec())?)
+            .await?;
+        assert!(!sender.replay().await);
+        assert_eq!(sender.spool.front().await?.map(|batch| batch.id), Some(id));
+        drop(sender);
+
+        let sender = Sender::new(
+            RecoveringPublisher {
+                available: AtomicBool::new(true),
+                observed: Notify::new(),
+            },
+            Spool::open(path, TEST_SPOOL_LIMIT_BYTES, "test".into()).await?,
+        );
+        assert!(sender.replay().await);
+        assert!(sender.spool.front().await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_retries_in_the_background_when_the_backend_recovers()
+    -> Result<(), Box<dyn StdError>> {
+        let directory = tempfile::tempdir()?;
+        let sender = Sender::new(
+            RecoveringPublisher {
+                available: AtomicBool::new(false),
+                observed: Notify::new(),
+            },
+            Spool::open(
+                directory.path().join("spool"),
+                TEST_SPOOL_LIMIT_BYTES,
+                "test".into(),
+            )
+            .await?,
+        );
+        let id = Uuid::from_u128(1);
+        let scenario = async {
+            sender
+                .send(AuditBatch::new(id, b"persisted audit".to_vec())?)
+                .await?;
+            sender.publisher.observed.notified().await;
+            assert_eq!(sender.spool.front().await?.map(|batch| batch.id), Some(id));
+            sender.publisher.available.store(true, Ordering::Relaxed);
+            sender.publisher.observed.notified().await;
+            while sender.spool.front().await?.is_some() {
+                sleep(Duration::from_millis(10)).await;
+            }
+            Ok(())
+        };
+        tokio::select! {
+            () = sender.replay_forever() => Err(io::Error::other("replay stopped").into()),
+            result = timeout(REPLAY_INTERVAL * 3, scenario) => result?,
+        }
+    }
+}

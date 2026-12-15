@@ -1,0 +1,42 @@
+# Agent image, including its tag or digest. Build with the repository root as context.
+image: ""
+
+# HTTPS address of the CargoWatch gRPC ingest service, including its port.
+endpoint: ""
+
+# Existing Secret in the release namespace with ca.crt, tls.crt and tls.key.
+# The client certificate URI SAN must be urn:cargowatch:agent:<registered-agent-uuid>.
+tlsSecretName: ""
+
+# Override the agent's default of 300 seconds between reports.
+reportIntervalSeconds: null
+
+hubble:
+  # Enable after configuring the Cilium static exporter with cilium-hubble-values.yaml.
+  enabled: false
+  exportDirectory: /var/run/cilium/hubble
+  exportFilename: events.log
+
+tetragon:
+  enabled: true
+  # Use the same directory and filename as the Tetragon Helm release.
+  exportDirectory: /var/log/tetragon
+  exportFilename: tetragon.log
+
+imageObservations:
+  # Watch Pod statuses assigned to each agent's node.
+  enabled: false
+  # Also read kubelet pull events and keep observations for the agent's node.
+  kubeletEvents: false
+
+podSecurity:
+  # Watch security-relevant fields of Pods assigned to each agent's node.
+  enabled: false
+
+# Reserve this node-local directory for one CargoWatch agent release.
+spoolDirectory: /var/lib/cargowatch-agent/spool
+
+# Further restrict scheduling to the nodes where Tetragon collection is enabled.
+nodeSelector: {}
+tolerations: []
+resources: {}

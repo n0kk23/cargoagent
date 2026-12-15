@@ -1,0 +1,19 @@
+# Merge into the existing Cilium release.
+hubble:
+  enabled: true
+  export:
+    static:
+      enabled: true
+      filePath: /var/run/cilium/hubble/events.log
+      fieldMask:
+        - uuid
+        - time
+        - node_name
+        - IP
+        - l4
+        - source.namespace
+        - source.pod_name
+        - destination.namespace
+        - destination.pod_name
+        - verdict
+        - drop_reason_desc

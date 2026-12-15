@@ -1,0 +1,2 @@
+[env]
+CARGOWATCH_INGEST_PROTO = { value = "proto/ingest.proto", relative = true }

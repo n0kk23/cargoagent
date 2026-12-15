@@ -1,0 +1,5 @@
+export:
+  mode: stdout
+
+tetragon:
+  exportAllowList: '{"event_set":["PROCESS_EXEC","PROCESS_EXIT"]}'

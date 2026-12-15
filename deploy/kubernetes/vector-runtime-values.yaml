@@ -1,0 +1,60 @@
+role: Agent
+
+env:
+  - name: CARGOWATCH_RUNTIME_URL
+    value: http://cargowatch:8080
+  - name: CARGOWATCH_CLUSTER_ID
+    value: "" # Set to the registered cluster UUID.
+
+persistence:
+  hostPath:
+    enabled: true
+    path: /var/lib/cargowatch-vector
+
+customConfig:
+  data_dir: /vector-data-dir
+
+  sources:
+    tetragon:
+      type: kubernetes_logs
+      extra_label_selector: app.kubernetes.io/name=tetragon
+      include_paths_glob_patterns:
+        - /var/log/pods/*/export-stdout/*.log
+
+  transforms:
+    process_events:
+      type: remap
+      inputs: [tetragon]
+      drop_on_error: true
+      drop_on_abort: true
+      source: |
+        . = parse_json!(string!(.message))
+        if !exists(.process_exec) && !exists(.process_exit) {
+          abort
+        }
+        del(.process_exec.process.arguments)
+        del(.process_exec.parent)
+        del(.process_exec.ancestors)
+        del(.process_exit.process.arguments)
+        del(.process_exit.parent)
+        del(.process_exit.ancestors)
+
+  sinks:
+    cargowatch:
+      type: http
+      inputs: [process_events]
+      uri: ${CARGOWATCH_RUNTIME_URL}/v1/ingest/${CARGOWATCH_CLUSTER_ID}/tetragon
+      method: post
+      healthcheck:
+        uri: ${CARGOWATCH_RUNTIME_URL}/readyz
+      framing:
+        method: newline_delimited
+      encoding:
+        codec: json
+      batch:
+        max_events: 500
+        max_bytes: 1000000
+      buffer:
+        type: disk
+        max_size: 536870912
+        when_full: block

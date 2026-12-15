@@ -1,0 +1,10 @@
+# Tetragon 1.8 writes the NDJSON stream to the node directory mounted by CargoWatch.
+# Disable the sidecar that copies the file to stdout.
+export:
+  mode: ""
+
+exportDirectory: /var/log/tetragon
+
+tetragon:
+  exportFilename: tetragon.log
+  exportAllowList: '{"event_set":["PROCESS_EXEC","PROCESS_EXIT"]}'
