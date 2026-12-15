@@ -1,18 +1,25 @@
-use std::io;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use std::{fs, io};
 
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::routing::post;
+use axum_server::Handle;
+use axum_server::tls_rustls::{RustlsConfig, from_tcp_rustls};
+use rustls::pki_types::pem::{Error as PemError, PemObject};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::{VerifierBuilderError, WebPkiClientVerifier};
+use rustls::{RootCertStore, ServerConfig};
 use serde::Deserialize;
 #[cfg(test)]
 use serde::Serialize;
 use serde_json::value::RawValue;
-use tokio::net::TcpListener;
+use thiserror::Error;
 use tokio::signal;
 use tokio::sync::Notify;
 use tokio::time::timeout;
@@ -22,6 +29,7 @@ use uuid::Uuid;
 use crate::ingest::audit::AuditBatch;
 use crate::ingest::batch::MAX_PAYLOAD_BYTES;
 use crate::ingest::delivery::{Publisher, Sender};
+use crate::secret::Secret;
 
 const AUDIT_PATH: &str = "/v1/ingest/kubernetes-audit";
 // Leave time to respond before kube-apiserver's 30-second request timeout.
@@ -52,17 +60,82 @@ enum AuditKind {
 
 const WEBHOOK_BATCH_NAMESPACE: Uuid = Uuid::from_u128(0x07da_243f_fee8_4c89_92ae_817e_375b_827d);
 
+pub(crate) struct WebhookConfig {
+    pub(crate) address: SocketAddr,
+    pub(crate) client_ca: PathBuf,
+    pub(crate) cert: PathBuf,
+    pub(crate) key: PathBuf,
+}
+
+#[derive(Debug, Error)]
+pub(crate) enum WebhookError {
+    #[error("could not read the Audit webhook client CA: {0}")]
+    ClientCaFile(#[source] io::Error),
+    #[error("could not read the Audit webhook server certificate: {0}")]
+    CertificateFile(#[source] io::Error),
+    #[error("could not read the Audit webhook server key: {0}")]
+    KeyFile(#[source] io::Error),
+    #[error("invalid Audit webhook certificate PEM: {0}")]
+    CertificatePem(#[from] PemError),
+    #[error("invalid Audit webhook server key PEM")]
+    KeyPem,
+    #[error("could not configure Audit webhook client authentication: {0}")]
+    ClientVerifier(#[from] VerifierBuilderError),
+    #[error("invalid Audit webhook TLS configuration: {0}")]
+    Tls(#[from] rustls::Error),
+    #[error("could not serve the Audit webhook: {0}")]
+    Server(#[from] io::Error),
+}
+
+fn tls_config(config: &WebhookConfig) -> Result<RustlsConfig, WebhookError> {
+    let client_ca = fs::read(&config.client_ca).map_err(WebhookError::ClientCaFile)?;
+    let mut roots = RootCertStore::empty();
+    for root in CertificateDer::pem_slice_iter(&client_ca) {
+        roots.add(root?)?;
+    }
+
+    let cert = fs::read(&config.cert).map_err(WebhookError::CertificateFile)?;
+    let chain = CertificateDer::pem_slice_iter(&cert).collect::<Result<Vec<_>, _>>()?;
+    let key = Secret::new(fs::read(&config.key).map_err(WebhookError::KeyFile)?);
+    let key = PrivateKeyDer::from_pem_slice(key.reveal()).map_err(|_| WebhookError::KeyPem)?;
+
+    // This trust store is dedicated to kube-apiserver clients. The outgoing gRPC CA
+    // can belong to a different PKI and must not grant access to the webhook.
+    let verifier = WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
+    let mut tls = ServerConfig::builder()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(chain, key)?;
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(RustlsConfig::from_config(Arc::new(tls)))
+}
+
 pub(crate) async fn serve(
-    address: SocketAddr,
+    config: &WebhookConfig,
     sender: Arc<Sender<impl Publisher + Send + Sync + 'static>>,
     ready: &Notify,
-) -> io::Result<()> {
-    let listener = TcpListener::bind(address).await?;
-    tracing::info!(address = %listener.local_addr()?, path = AUDIT_PATH, "Audit webhook listening");
+) -> Result<(), WebhookError> {
+    let tls = tls_config(config)?;
+    let listener = TcpListener::bind(config.address)?;
+    let address = listener.local_addr()?;
+    let handle = Handle::new();
+    let server = from_tcp_rustls(listener, tls)?
+        .handle(handle.clone())
+        .serve(router(sender).into_make_service());
+    tracing::info!(
+        address = %address,
+        path = AUDIT_PATH,
+        "Audit webhook listening with mTLS"
+    );
     ready.notify_one();
-    axum::serve(listener, router(sender))
-        .with_graceful_shutdown(shutdown())
-        .await
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => result?,
+        () = shutdown() => {
+            handle.graceful_shutdown(None);
+            server.await?;
+        }
+    }
+    Ok(())
 }
 
 fn router<P: Publisher + Send + Sync + 'static>(sender: Arc<Sender<P>>) -> Router {

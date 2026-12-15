@@ -37,8 +37,8 @@ enum RunError {
     ImportTimeout(#[from] tokio::time::error::Elapsed),
     #[error("the queued audit batch could not be found")]
     MissingBatch,
-    #[error("could not run the audit webhook")]
-    Webhook(#[from] io::Error),
+    #[error(transparent)]
+    Webhook(#[from] webhook::WebhookError),
     #[error(transparent)]
     Deployment(#[from] deployment::WatchError),
     #[error(transparent)]
@@ -108,7 +108,7 @@ async fn run(mut args: Args) -> Result<(), RunError> {
     let replay = tokio::spawn(async move { replay_sender.replay_forever().await });
     let result = match input {
         Input::File(_) => Ok(()),
-        Input::Webhook(address) => webhook::serve(address, sender, &ready)
+        Input::Webhook(config) => webhook::serve(&config, sender, &ready)
             .await
             .map_err(RunError::from),
         Input::WatchDeployments(namespaces) => deployment::watch(namespaces, &sender, &ready)

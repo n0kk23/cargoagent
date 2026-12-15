@@ -20,3 +20,44 @@ The [Helm chart](deploy/kubernetes/cargowatch-agent) deploys the node collectors
 To configure the chart, provide an agent image, the CargoWatch gRPC endpoint, and an existing Kubernetes Secret containing `ca.crt`, `tls.crt`, and `tls.key`. Register the agent certificate's UUID with CargoWatch before deploying. Collector settings are documented in [values.yaml](deploy/kubernetes/cargowatch-agent/values.yaml).
 
 The [Dockerfile](Dockerfile) builds a Distroless image by default and provides a `debian` target with a shell for diagnostics.
+
+### Kubernetes Audit webhook
+
+Start a separate agent process with outbound gRPC credentials and inbound webhook credentials.
+
+```sh
+cargowatch-agent \
+  --endpoint=https://ingest.example.com:443 \
+  --ca=/etc/cargoagent/ingest/ca.pem \
+  --cert=/etc/cargoagent/ingest/agent-chain.pem \
+  --key=/etc/cargoagent/ingest/agent-key.pem \
+  --listen=0.0.0.0:8443 \
+  --webhook-client-ca=/etc/cargoagent/audit/client-ca.pem \
+  --webhook-cert=/etc/cargoagent/audit/server-chain.pem \
+  --webhook-key=/etc/cargoagent/audit/server-key.pem
+```
+
+The webhook requires a client certificate. Use a dedicated client CA that issues certificates for the kube-apiserver audit senders. The agent trusts every valid client certificate chained to a CA in `--webhook-client-ca`. The webhook server certificate must cover the DNS name used in the webhook URL.
+
+Set `--audit-webhook-config-file=/etc/kubernetes/audit/webhook.kubeconfig` on kube-apiserver. Mount the kubeconfig and its referenced PEM files where kube-apiserver can read them. The server CA in this kubeconfig verifies the agent. The client certificate and key authenticate kube-apiserver to the agent. [Kubernetes Audit documentation](https://kubernetes.io/docs/tasks/debug/debug-cluster/audit/#webhook-backend)
+
+```yaml
+apiVersion: v1
+kind: Config
+clusters:
+  - name: cargoagent
+    cluster:
+      server: https://audit.example.com:8443/v1/ingest/kubernetes-audit
+      certificate-authority: /etc/kubernetes/audit/server-ca.pem
+users:
+  - name: kube-apiserver
+    user:
+      client-certificate: /etc/kubernetes/audit/client-chain.pem
+      client-key: /etc/kubernetes/audit/client-key.pem
+contexts:
+  - name: audit
+    context:
+      cluster: cargoagent
+      user: kube-apiserver
+current-context: audit
+```

@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::ingest::audit::AuditBatch;
 use crate::ingest::batch::{BatchError, MAX_PAYLOAD_BYTES, Source};
+use crate::webhook::WebhookConfig;
 
 const DEFAULT_REPORT_INTERVAL_SECONDS: i32 = 300;
 const DEFAULT_IMPORT_TIMEOUT_SECONDS: u64 = 25;
@@ -62,9 +63,21 @@ pub(crate) struct Args {
     #[arg(long, required_unless_present_any = ["listen", "watch_deployments", "tetragon_export", "hubble_export", "watch_pod_images", "watch_pod_security"], conflicts_with_all = ["listen", "watch_deployments", "tetragon_export", "hubble_export", "watch_pod_images", "watch_pod_security"])]
     batch_id: Option<Uuid>,
 
-    /// Listen address of the Kubernetes Audit HTTP webhook
-    #[arg(long)]
+    /// Listen address of the Kubernetes Audit mTLS webhook
+    #[arg(long, requires_all = ["webhook_client_ca", "webhook_cert", "webhook_key"])]
     listen: Option<SocketAddr>,
+
+    /// PEM CA bundle used to authenticate kube-apiserver
+    #[arg(long, requires = "listen")]
+    webhook_client_ca: Option<PathBuf>,
+
+    /// Audit webhook server certificate chain in PEM format
+    #[arg(long, requires = "listen")]
+    webhook_cert: Option<PathBuf>,
+
+    /// Audit webhook server private key in PEM format
+    #[arg(long, requires = "listen")]
+    webhook_key: Option<PathBuf>,
 
     /// Watch Deployments in this namespace using kubeconfig or in-cluster credentials. Repeat to add namespaces.
     #[arg(long, value_name = "NAMESPACE", conflicts_with = "listen", value_parser = parse_namespace)]
@@ -93,7 +106,7 @@ pub(crate) struct Args {
 
 pub(crate) enum Input {
     File(AuditBatch),
-    Webhook(SocketAddr),
+    Webhook(WebhookConfig),
     WatchDeployments(Vec<String>),
     Tetragon(PathBuf),
     Hubble(PathBuf),
@@ -135,6 +148,8 @@ pub(crate) enum InputError {
     Batch(#[from] BatchError),
     #[error("payload path and batch ID are required for file delivery")]
     MissingFileArguments,
+    #[error("client CA, server certificate, and server key are required for the Audit webhook")]
+    MissingWebhookTlsArguments,
 }
 
 impl Args {
@@ -152,7 +167,19 @@ impl Args {
             return Ok(Input::WatchPodSecurity(node));
         }
         if let Some(address) = self.listen {
-            return Ok(Input::Webhook(address));
+            let (Some(client_ca), Some(cert), Some(key)) = (
+                self.webhook_client_ca.take(),
+                self.webhook_cert.take(),
+                self.webhook_key.take(),
+            ) else {
+                return Err(InputError::MissingWebhookTlsArguments);
+            };
+            return Ok(Input::Webhook(WebhookConfig {
+                address,
+                client_ca,
+                cert,
+                key,
+            }));
         }
         if !self.watch_deployments.is_empty() {
             let mut namespaces = std::mem::take(&mut self.watch_deployments);
