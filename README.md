@@ -1,67 +1,66 @@
 # CargoAgent
 
-CargoAgent is a Rust agent that collects security telemetry from Kubernetes clusters and sends it to the [CargoWatch SIEM core](https://github.com/n0kk23/cargowatch). CargoWatch normalizes and stores the events, runs detections, and makes the results available for investigation.
+CargoAgent is the Rust collector for [CargoWatch](https://github.com/n0kk23/cargowatch), a self-hosted SIEM. It runs inside monitored Kubernetes clusters and forwards security telemetry to CargoWatch for detection and investigation.
 
-## What it collects
+## Architecture
 
-- Process execution and exit events from Tetragon
-- Network flow events from Cilium Hubble
-- Kubernetes audit events via webhook or file import
-- Deployment environment variable and reference changes, with literal values omitted
-- Container image usage from Pod status and image pull events from the kubelet
-- Pod security settings such as privileged containers, host namespace sharing, and hostPath mounts
+The [Helm chart](deploy/kubernetes/cargowatch-agent) runs node collectors as a DaemonSet with one Pod per selected Linux worker node. The collectors read Tetragon and Cilium Hubble exports and watch Kubernetes resources. Kubernetes audit ingestion and Deployment watching run as separate agent processes.
 
-CargoAgent queues event batches on disk before sending them over gRPC with mutual TLS. It retries queued batches after interruptions and removes them from disk when CargoWatch acknowledges receipt.
+CargoAgent writes batches to a persistent local queue and sends them over gRPC with mutual TLS using the [shared Protobuf contract](proto/ingest.proto). The queue retains batches across restarts and retries them until CargoWatch acknowledges receipt.
 
-## Deployment
+CargoWatch uses the agent certificate to identify the source cluster. A message broker buffers accepted batches before the backend normalizes events and stores them in ClickHouse.
 
-The [Helm chart](deploy/kubernetes/cargowatch-agent) deploys the node collectors as a DaemonSet on selected Linux worker nodes. Audit ingestion and Deployment watching run as separate agent modes.
+## Deploy with Helm
 
-To configure the chart, provide an agent image, the CargoWatch gRPC endpoint, and an existing Kubernetes Secret containing `ca.crt`, `tls.crt`, and `tls.key`. Register the agent certificate's UUID with CargoWatch before deploying. Collector settings are documented in [values.yaml](deploy/kubernetes/cargowatch-agent/values.yaml).
+This example enables Tetragon process events. Run the commands from the repository root with Docker, Helm 3 and `kubectl` configured for the monitored cluster. The agent namespace must allow the chart's `hostPath` mounts and root UID. You'll also need a running CargoWatch instance with an enabled cluster record and a gRPC endpoint reachable from the worker nodes.
 
-The [Dockerfile](Dockerfile) builds a Distroless image by default and provides a `debian` target with a shell for diagnostics.
+### 1. Build and publish the agent image
 
-The spool limits pending batches per input mode by bytes and file count. Set `--spool-max-files` or `CARGOWATCH_AGENT_SPOOL_MAX_FILES` to override the default of 16,384 pending files. On Unix, the spool root must be owned by the agent's effective user and writable only by that user. Its per-agent and per-mode directories must also deny other users access. Use a spool root under trusted parent directories.
-
-Replay moves a corrupt batch to a quarantine file in the same directory and continues with the next batch. The queue uses 16 quarantine slots per mode and replaces an earlier sample when a slot is reused. Each move logs the batch ID, file path and process counter `spool_quarantined_batches_total`.
-
-### Kubernetes Audit webhook
-
-Start a separate agent process with outbound gRPC credentials and inbound webhook credentials.
+Use a registry the nodes can pull from. Match `--platform` to the worker architecture, or pass both platforms for a mixed cluster.
 
 ```sh
-cargowatch-agent \
-  --endpoint=https://ingest.example.com:443 \
-  --ca=/etc/cargoagent/ingest/ca.pem \
-  --cert=/etc/cargoagent/ingest/agent-chain.pem \
-  --key=/etc/cargoagent/ingest/agent-key.pem \
-  --listen=0.0.0.0:8443 \
-  --webhook-client-ca=/etc/cargoagent/audit/client-ca.pem \
-  --webhook-cert=/etc/cargoagent/audit/server-chain.pem \
-  --webhook-key=/etc/cargoagent/audit/server-key.pem
+agent_image=registry.example.com/cargoagent:deploy
+docker buildx build --platform linux/amd64 --tag "$agent_image" --push .
 ```
 
-The webhook requires a client certificate. Use a dedicated client CA that issues certificates for the kube-apiserver audit senders. The agent trusts every valid client certificate chained to a CA in `--webhook-client-ca`. The webhook server certificate must cover the DNS name used in the webhook URL.
+### 2. Register the agent and create its TLS Secret
 
-Set `--audit-webhook-config-file=/etc/kubernetes/audit/webhook.kubeconfig` on kube-apiserver. Mount the kubeconfig and its referenced PEM files where kube-apiserver can read them. The server CA in this kubeconfig verifies the agent. The client certificate and key authenticate kube-apiserver to the agent. [Kubernetes Audit documentation](https://kubernetes.io/docs/tasks/debug/debug-cluster/audit/#webhook-backend)
+Prepare the CA certificate that verifies the CargoWatch gRPC server (`ca.crt`), an agent client certificate chain trusted by CargoWatch (`tls.crt`) and its private key (`tls.key`). The client certificate must have a URI SAN of `urn:cargowatch:agent:<agent_id>` with a UUID as the agent ID. The DaemonSet uses this identity on all its nodes.
 
-```yaml
-apiVersion: v1
-kind: Config
-clusters:
-  - name: cargoagent
-    cluster:
-      server: https://audit.example.com:8443/v1/ingest/kubernetes-audit
-      certificate-authority: /etc/kubernetes/audit/server-ca.pem
-users:
-  - name: kube-apiserver
-    user:
-      client-certificate: /etc/kubernetes/audit/client-chain.pem
-      client-key: /etc/kubernetes/audit/client-key.pem
-contexts:
-  - name: audit
-    context:
-      cluster: cargoagent
-      user: kube-apiserver
-current-context: audit
+Using an authenticated CargoWatch session with permission to register agents, send `PUT /v1/clusters/<cluster_id>/agents/<agent_id>` to the CargoWatch REST API with an empty body. Use the enabled cluster's UUID and the UUID from the certificate. A successful request returns HTTP `204`.
+
+```sh
+kubectl create namespace cargoagent --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n cargoagent create secret generic cargoagent-tls \
+  --from-file=ca.crt=./ca.crt \
+  --from-file=tls.crt=./tls.crt \
+  --from-file=tls.key=./tls.key
 ```
+
+### 3. Configure the Tetragon exporter
+
+For a new Tetragon release, install the upstream chart with the supplied values. If you already run Tetragon, apply the export settings to your existing release configuration so it writes `/var/log/tetragon/tetragon.log` on the worker nodes. [Tetragon installation guide](https://tetragon.io/docs/installation/kubernetes/)
+
+```sh
+helm repo add cilium https://helm.cilium.io
+helm repo update cilium
+helm upgrade --install tetragon cilium/tetragon --version 1.8.0 \
+  --namespace kube-system --values deploy/kubernetes/tetragon-agent-values.yaml
+kubectl -n kube-system rollout status daemonset/tetragon --timeout=5m
+```
+
+### 4. Install and verify CargoAgent
+
+Replace the example address with your CargoWatch gRPC ingest endpoint. Tetragon is enabled by default. Use the [chart values](deploy/kubernetes/cargowatch-agent/values.yaml) to select other collectors or restrict collection to specific workers.
+
+```sh
+helm upgrade --install cargoagent ./deploy/kubernetes/cargowatch-agent \
+  --namespace cargoagent \
+  --set-string image="$agent_image" \
+  --set-string endpoint=https://ingest.example.com:443 \
+  --set-string tlsSecretName=cargoagent-tls
+kubectl -n cargoagent rollout status daemonset/cargoagent --timeout=5m
+kubectl -n cargoagent get pods -l app.kubernetes.io/instance=cargoagent -o wide
+```
+
+In the CargoWatch REST API, `GET /v1/clusters` should show recent `agentSources` reports for the expected nodes. After a workload generates process events, check that the Tetragon entry in `sourceProgress` shows a recent `lastProcessedBatchAt`.
