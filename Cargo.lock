@@ -352,6 +352,7 @@ dependencies = [
  "prost",
  "protoc-bin-vendored",
  "regex",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

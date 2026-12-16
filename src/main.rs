@@ -10,6 +10,7 @@ mod tetragon;
 mod webhook;
 
 use std::io;
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -71,10 +72,10 @@ async fn run(mut args: Args) -> Result<(), RunError> {
     let publisher =
         GrpcPublisher::from_pem_files(args.endpoint.clone(), &args.ca, &args.cert, &args.key)?;
     let spool = Spool::open(
-        args.spool_dir
-            .join(publisher.agent_id.to_string())
-            .join(input.spool_name()),
+        args.spool_dir,
+        Path::new(&publisher.agent_id.to_string()).join(input.spool_name()),
         args.spool_max_bytes,
+        args.spool_max_files,
         args.endpoint,
     )
     .await

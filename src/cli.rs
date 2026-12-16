@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::ingest::audit::AuditBatch;
 use crate::ingest::batch::{BatchError, MAX_PAYLOAD_BYTES, Source};
+use crate::ingest::spool::DEFAULT_MAX_FILES;
 use crate::webhook::WebhookConfig;
 
 const DEFAULT_REPORT_INTERVAL_SECONDS: i32 = 300;
@@ -46,6 +47,10 @@ pub(crate) struct Args {
     /// Maximum bytes on disk per input mode
     #[arg(long, default_value_t = 512 * 1024 * 1024)]
     pub(crate) spool_max_bytes: u64,
+
+    /// Maximum pending batch files per input mode
+    #[arg(long, env = "CARGOWATCH_AGENT_SPOOL_MAX_FILES", default_value_t = DEFAULT_MAX_FILES)]
+    pub(crate) spool_max_files: usize,
 
     /// Seconds between collector readiness reports
     #[arg(long, env = "CARGOWATCH_AGENT_REPORT_INTERVAL_SECONDS", default_value_t = DEFAULT_REPORT_INTERVAL_SECONDS, value_parser = clap::value_parser!(i32).range(1..))]

@@ -101,19 +101,19 @@ impl<P: Publisher> Sender<P> {
     ) -> Result<Option<Receipt>, DeliveryError<P::Error>> {
         let id = batch.id;
         let batch = Arc::new(batch);
+        let mut drained = false;
         loop {
             match self.spool.append(Arc::clone(&batch)).await {
                 Ok(()) => return self.flush(id).await,
                 Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
-                    ) =>
+                    if !drained
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+                        ) =>
                 {
-                    // A one-shot import owns the queue and has no background replay worker.
-                    if self.deliver_next().await?.is_none() {
-                        return Err(error.into());
-                    }
+                    // Even without a receipt, replay may have freed space by quarantining a batch.
+                    drained = self.deliver_next().await?.is_none();
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -174,6 +174,7 @@ impl<P: Publisher> Sender<P> {
 #[cfg(test)]
 mod tests {
     use std::convert::Infallible;
+    use std::fs;
     use std::future::ready;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -183,7 +184,10 @@ mod tests {
     use super::*;
     use crate::ingest::audit::AuditBatch;
     use crate::ingest::batch::MAX_PAYLOAD_BYTES;
-    use crate::ingest::spool::TEST_SPOOL_LIMIT_BYTES;
+    use crate::ingest::spool::{DEFAULT_MAX_FILES, TEST_SPOOL_LIMIT_BYTES};
+
+    // Restrict the fixture to a single queued batch file to exercise file-count backpressure.
+    const SINGLE_BATCH_QUEUE_FILES: usize = 1;
 
     struct PublisherStub(Uuid);
 
@@ -220,8 +224,10 @@ mod tests {
         let sender = Sender::new(
             RecordingPublisher::default(),
             Spool::open(
-                directory.path().join("spool"),
+                directory.path().into(),
+                "spool".into(),
                 SINGLE_BATCH_QUEUE_BYTES,
+                DEFAULT_MAX_FILES,
                 "test".into(),
             )
             .await?,
@@ -249,6 +255,47 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn test_one_shot_import_recovers_from_a_truncated_copy_of_the_same_batch()
+    -> Result<(), Box<dyn StdError>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("spool");
+        let spool = Spool::open(
+            directory.path().into(),
+            "spool".into(),
+            TEST_SPOOL_LIMIT_BYTES,
+            SINGLE_BATCH_QUEUE_FILES,
+            "test".into(),
+        )
+        .await?;
+        let sender = Sender::new(RecordingPublisher::default(), spool);
+        let id = Uuid::from_u128(1);
+        let payload = b"audit".to_vec();
+        sender.send(AuditBatch::new(id, payload.clone())?).await?;
+        let record = fs::read_dir(path)?
+            .collect::<io::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|file| file.path())
+            .find(|file| {
+                file.extension()
+                    .is_some_and(|extension| extension == "batch")
+            })
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        fs::write(record, [])?;
+
+        let receipt = sender.import(AuditBatch::new(id, payload)?.into()).await?;
+        assert_eq!(receipt.map(|receipt| receipt.batch_id), Some(id));
+        assert_eq!(
+            sender
+                .publisher
+                .0
+                .into_inner()
+                .map_err(|_| io::Error::other("recording lock poisoned"))?,
+            [id],
+        );
+        Ok(())
+    }
+
     impl Publisher for PublisherStub {
         type Error = Infallible;
 
@@ -270,10 +317,16 @@ mod tests {
         let id = Uuid::from_u128(rng.u128(1..));
         let payload = vec![rng.u8(..)];
         let directory = tempfile::tempdir()?;
-        let path = directory.path().join("spool");
         let sender = Sender::new(
             PublisherStub(Uuid::nil()),
-            Spool::open(path.clone(), TEST_SPOOL_LIMIT_BYTES, "test".into()).await?,
+            Spool::open(
+                directory.path().into(),
+                "spool".into(),
+                TEST_SPOOL_LIMIT_BYTES,
+                DEFAULT_MAX_FILES,
+                "test".into(),
+            )
+            .await?,
         );
         let batch = AuditBatch::new(id, payload)?;
         assert_eq!(sender.send(batch).await?, id);
@@ -285,7 +338,14 @@ mod tests {
 
         let sender = Sender::new(
             PublisherStub(id),
-            Spool::open(path, TEST_SPOOL_LIMIT_BYTES, "test".into()).await?,
+            Spool::open(
+                directory.path().into(),
+                "spool".into(),
+                TEST_SPOOL_LIMIT_BYTES,
+                DEFAULT_MAX_FILES,
+                "test".into(),
+            )
+            .await?,
         );
         let receipt = sender
             .flush(id)
@@ -327,14 +387,20 @@ mod tests {
     async fn test_replays_a_failed_delivery_after_reopening_the_queue()
     -> Result<(), Box<dyn StdError>> {
         let directory = tempfile::tempdir()?;
-        let path = directory.path().join("spool");
         let id = Uuid::from_u128(1);
         let sender = Sender::new(
             RecoveringPublisher {
                 available: AtomicBool::new(false),
                 observed: Notify::new(),
             },
-            Spool::open(path.clone(), TEST_SPOOL_LIMIT_BYTES, "test".into()).await?,
+            Spool::open(
+                directory.path().into(),
+                "spool".into(),
+                TEST_SPOOL_LIMIT_BYTES,
+                DEFAULT_MAX_FILES,
+                "test".into(),
+            )
+            .await?,
         );
         sender
             .send(AuditBatch::new(id, b"persisted audit".to_vec())?)
@@ -348,7 +414,14 @@ mod tests {
                 available: AtomicBool::new(true),
                 observed: Notify::new(),
             },
-            Spool::open(path, TEST_SPOOL_LIMIT_BYTES, "test".into()).await?,
+            Spool::open(
+                directory.path().into(),
+                "spool".into(),
+                TEST_SPOOL_LIMIT_BYTES,
+                DEFAULT_MAX_FILES,
+                "test".into(),
+            )
+            .await?,
         );
         assert!(sender.replay().await);
         assert!(sender.spool.front().await?.is_none());
@@ -365,8 +438,10 @@ mod tests {
                 observed: Notify::new(),
             },
             Spool::open(
-                directory.path().join("spool"),
+                directory.path().into(),
+                "spool".into(),
                 TEST_SPOOL_LIMIT_BYTES,
+                DEFAULT_MAX_FILES,
                 "test".into(),
             )
             .await?,

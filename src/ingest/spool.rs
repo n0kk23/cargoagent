@@ -13,11 +13,16 @@ use super::batch::{Batch, MAX_PAYLOAD_BYTES, Source};
 
 const DESTINATION: &str = "destination";
 const TEMP_PREFIX: &str = ".spool-tmp-";
+const QUARANTINE_PREFIX: &str = "quarantine-";
 const FORMAT_VERSION: u8 = 1;
 // One byte each for the format version and source, followed by a four-byte CRC32C.
 const HEADER_BYTES: usize = 6;
 // Maximum on-disk size of one batch, including its header.
 const MAX_FILE_BYTES: u64 = (MAX_PAYLOAD_BYTES + HEADER_BYTES) as u64;
+// Pending batch files allowed per input mode, independent of their byte size.
+pub(crate) const DEFAULT_MAX_FILES: usize = 16_384;
+// Diagnostic sample in files per input mode, bounded even if corruption recurs.
+const QUARANTINE_SLOTS: u64 = 16;
 const STATS_INTERVAL: Duration = Duration::from_secs(30);
 
 // 4 MiB gives delivery and webhook tests room to queue batches without testing backpressure.
@@ -30,13 +35,33 @@ pub(crate) struct Spool {
 
 impl Spool {
     pub(crate) async fn open(
-        path: PathBuf,
+        root: PathBuf,
+        relative_path: PathBuf,
         max_bytes: u64,
+        max_files: usize,
         destination: String,
     ) -> io::Result<Self> {
-        let state = tokio::task::spawn_blocking(move || Queue::open(path, max_bytes, &destination))
-            .await
-            .map_err(io::Error::other)??;
+        let state = tokio::task::spawn_blocking(move || {
+            // Strip a trailing separator so symlink_metadata checks the root itself.
+            let mut path: PathBuf = root.components().collect();
+            prepare_directory(&path, false)?;
+            if let Some(parent) = relative_path.parent() {
+                for component in parent.components() {
+                    path.push(component);
+                    prepare_directory(&path, true)?;
+                }
+            }
+            Queue::open(
+                path.join(relative_path.file_name().ok_or_else(|| {
+                    io::Error::new(ErrorKind::InvalidInput, "missing disk queue name")
+                })?),
+                max_bytes,
+                max_files,
+                &destination,
+            )
+        })
+        .await
+        .map_err(io::Error::other)??;
         Ok(Self {
             state: Arc::new(Mutex::new(state)),
         })
@@ -77,10 +102,26 @@ impl Entry {
         directory.join(format!("{:020}-{}.batch", self.number, self.id))
     }
 
+    fn quarantine_path(self, directory: &Path) -> PathBuf {
+        directory.join(format!(
+            "{QUARANTINE_PREFIX}{}",
+            self.number % QUARANTINE_SLOTS
+        ))
+    }
+
     fn read(self, directory: &Path) -> io::Result<Batch> {
+        if !(HEADER_BYTES as u64 + 1..=MAX_FILE_BYTES).contains(&self.bytes) {
+            return Err(invalid("invalid disk queue record size"));
+        }
         let mut file = File::open(self.path(directory))?;
         let mut header = [0; HEADER_BYTES];
-        file.read_exact(&mut header)?;
+        file.read_exact(&mut header).map_err(|error| {
+            if error.kind() == ErrorKind::UnexpectedEof {
+                invalid("truncated disk queue record header")
+            } else {
+                error
+            }
+        })?;
         let source = match (header[0], header[1]) {
             (FORMAT_VERSION, 1) => Source::KubernetesAudit,
             (FORMAT_VERSION, 2) => Source::Tetragon,
@@ -100,7 +141,8 @@ impl Entry {
                 "disk queue record failed its checksum or length check",
             ));
         }
-        Batch::new(source, self.id, payload).map_err(io::Error::other)
+        Batch::new(source, self.id, payload)
+            .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
     }
 }
 
@@ -112,33 +154,41 @@ struct Queue {
     by_id: HashMap<Uuid, Entry>,
     bytes_used: u64,
     max_bytes: u64,
+    max_files: usize,
     next_number: u64,
     directory_dirty: bool,
     last_stats: Instant,
+    quarantined_total: u64,
 }
 
 impl Queue {
-    fn open(path: PathBuf, max_bytes: u64, destination: &str) -> io::Result<Self> {
+    fn open(
+        path: PathBuf,
+        max_bytes: u64,
+        max_files: usize,
+        destination: &str,
+    ) -> io::Result<Self> {
         if max_bytes < MAX_FILE_BYTES {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 "disk queue limit must fit one maximum-size batch",
             ));
         }
-        let mut builder = DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
+        if max_files == 0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "disk queue limit must allow at least one file",
+            ));
         }
-        builder.create(&path)?;
+        prepare_directory(&path, true)?;
+        let lock_path = path.join(".lock");
+        reject_non_regular_file(&lock_path)?;
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(path.join(".lock"))?;
+            .open(lock_path)?;
         lock.try_lock().map_err(io::Error::from)?;
 
         let directory = File::open(&path)?;
@@ -154,6 +204,7 @@ impl Queue {
         }
         let entries = load_entries(&path)?;
         let destination_path = path.join(DESTINATION);
+        reject_non_regular_file(&destination_path)?;
         match fs::read(&destination_path) {
             Ok(bound) if bound != destination.as_bytes() => {
                 return Err(invalid(
@@ -176,7 +227,11 @@ impl Queue {
             .map_or(0, |entry| entry.number)
             .checked_add(1)
             .ok_or_else(|| invalid("disk queue sequence exhausted"))?;
-        let bytes_used = entries.iter().map(|entry| entry.bytes).sum();
+        let bytes_used = entries.iter().try_fold(0_u64, |total, entry| {
+            total
+                .checked_add(entry.bytes)
+                .ok_or_else(|| invalid("disk queue size exceeds supported range"))
+        })?;
         let by_id: HashMap<_, _> = entries.iter().map(|entry| (entry.id, *entry)).collect();
         if by_id.len() != entries.len() {
             return Err(invalid("duplicate UUIDs in disk queue"));
@@ -186,6 +241,7 @@ impl Queue {
             bytes = bytes_used,
             limit_bytes = max_bytes,
             batches = entries.len(),
+            limit_files = max_files,
             "Opened disk queue"
         );
         Ok(Self {
@@ -196,15 +252,27 @@ impl Queue {
             by_id,
             bytes_used,
             max_bytes,
+            max_files,
             next_number,
             directory_dirty: false,
             last_stats: Instant::now(),
+            quarantined_total: 0,
         })
     }
 
     fn append(&mut self, batch: &Batch) -> io::Result<()> {
         if let Some(entry) = self.by_id.get(&batch.id) {
-            let existing = entry.read(&self.path)?;
+            let existing = entry.read(&self.path).map_err(|error| {
+                if error.kind() == ErrorKind::InvalidData {
+                    // Let replay quarantine the original in order before accepting its retry.
+                    io::Error::new(
+                        ErrorKind::StorageFull,
+                        "existing disk queue record awaits quarantine",
+                    )
+                } else {
+                    error
+                }
+            })?;
             if existing.source != batch.source || existing.payload != batch.payload {
                 return Err(io::Error::new(
                     ErrorKind::AlreadyExists,
@@ -215,7 +283,9 @@ impl Queue {
         }
 
         let bytes = (batch.payload.len() + HEADER_BYTES) as u64;
-        if bytes > self.max_bytes.saturating_sub(self.bytes_used) {
+        if self.entries.len() >= self.max_files
+            || bytes > self.max_bytes.saturating_sub(self.bytes_used)
+        {
             return Err(io::Error::new(
                 ErrorKind::StorageFull,
                 "configured disk queue limit reached",
@@ -260,14 +330,34 @@ impl Queue {
                 bytes = self.bytes_used,
                 limit_bytes = self.max_bytes,
                 batches = self.entries.len(),
+                limit_files = self.max_files,
+                spool_quarantined_batches_total = self.quarantined_total,
                 "Disk queue usage"
             );
             self.last_stats = Instant::now();
         }
-        self.entries
-            .front()
-            .map(|entry| entry.read(&self.path))
-            .transpose()
+        while let Some(entry) = self.entries.front().copied() {
+            match entry.read(&self.path) {
+                Ok(batch) => return Ok(Some(batch)),
+                Err(error) if error.kind() == ErrorKind::InvalidData => {
+                    // Move the bad record atomically within the same directory before advancing.
+                    let quarantine_path = entry.quarantine_path(&self.path);
+                    fs::rename(entry.path(&self.path), &quarantine_path)?;
+                    self.remove_front(entry);
+                    self.quarantined_total += 1;
+                    tracing::warn!(
+                        batch_id = %entry.id,
+                        quarantine_path = %quarantine_path.display(),
+                        spool_quarantined_batches_total = self.quarantined_total,
+                        %error,
+                        "Quarantined corrupt disk queue record"
+                    );
+                    self.sync_directory()?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
     }
 
     fn acknowledge(&mut self, id: Uuid) -> io::Result<()> {
@@ -283,11 +373,15 @@ impl Queue {
                 )
             })?;
         fs::remove_file(entry.path(&self.path))?;
+        self.remove_front(entry);
+        self.sync_directory()
+    }
+
+    fn remove_front(&mut self, entry: Entry) {
         self.directory_dirty = true;
         self.entries.pop_front();
         self.by_id.remove(&entry.id);
         self.bytes_used -= entry.bytes;
-        self.sync_directory()
     }
 
     fn sync_directory(&mut self) -> io::Result<()> {
@@ -296,6 +390,52 @@ impl Queue {
             self.directory_dirty = false;
         }
         Ok(())
+    }
+}
+
+fn prepare_directory(path: &Path, private: bool) -> io::Result<()> {
+    if let Err(error) = fs::symlink_metadata(path) {
+        if error.kind() != ErrorKind::NotFound {
+            return Err(error);
+        }
+        let mut builder = DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(path)?;
+    }
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() {
+        return Err(invalid(
+            "disk queue path must be a directory, not a symlink",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let forbidden = if private { 0o077 } else { 0o022 };
+        if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & forbidden != 0
+        {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "disk queue directory has an unsafe owner or permissions",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn reject_non_regular_file(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_file() => {
+            Err(invalid("disk queue metadata must be a regular file"))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -333,11 +473,14 @@ fn load_entries(path: &Path) -> io::Result<VecDeque<Entry>> {
             })
             .ok_or_else(|| invalid("invalid disk queue file name"))?;
         let metadata = file.metadata()?;
-        let bytes = metadata.len();
-        if !metadata.is_file() || !(HEADER_BYTES as u64 + 1..=MAX_FILE_BYTES).contains(&bytes) {
-            return Err(invalid("invalid disk queue file size or type"));
+        if !metadata.is_file() {
+            return Err(invalid("disk queue record must be a regular file"));
         }
-        entries.push(Entry { id, number, bytes });
+        entries.push(Entry {
+            id,
+            number,
+            bytes: metadata.len(),
+        });
     }
     entries.sort_unstable_by_key(|entry| entry.number);
     if entries
@@ -384,7 +527,12 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("spool");
-        let mut queue = Queue::open(path.clone(), MAX_FILE_BYTES, DESTINATION_URL)?;
+        let mut queue = Queue::open(
+            path.clone(),
+            MAX_FILE_BYTES,
+            DEFAULT_MAX_FILES,
+            DESTINATION_URL,
+        )?;
         let first = Uuid::from_u128(2);
         let second = Uuid::from_u128(1);
         let batch = Batch::new(Source::KubernetesAudit, first, b"audit".to_vec())?;
@@ -396,14 +544,27 @@ mod tests {
 
         let abandoned = path.join(".spool-tmp-abandoned");
         fs::write(&abandoned, b"partial")?;
-        let mut queue = Queue::open(path.clone(), MAX_FILE_BYTES, DESTINATION_URL)?;
+        let mut queue = Queue::open(
+            path.clone(),
+            MAX_FILE_BYTES,
+            DEFAULT_MAX_FILES,
+            DESTINATION_URL,
+        )?;
         assert!(!abandoned.exists());
         assert_eq!(queue.front()?.map(|batch| batch.id), Some(first));
         queue.acknowledge(first)?;
         drop(queue);
 
-        assert!(Queue::open(path.clone(), MAX_FILE_BYTES, "https://other.example.test").is_err());
-        let mut queue = Queue::open(path, MAX_FILE_BYTES, DESTINATION_URL)?;
+        assert!(
+            Queue::open(
+                path.clone(),
+                MAX_FILE_BYTES,
+                DEFAULT_MAX_FILES,
+                "https://other.example.test"
+            )
+            .is_err()
+        );
+        let mut queue = Queue::open(path, MAX_FILE_BYTES, DEFAULT_MAX_FILES, DESTINATION_URL)?;
         assert_eq!(queue.front()?.map(|batch| batch.id), Some(second));
         queue.acknowledge(second)?;
         assert!(queue.front()?.is_none());
@@ -417,6 +578,7 @@ mod tests {
         let mut queue = Queue::open(
             directory.path().join("spool"),
             MAX_FILE_BYTES,
+            DEFAULT_MAX_FILES,
             DESTINATION_URL,
         )?;
         let first = Uuid::from_u128(1);
@@ -438,15 +600,23 @@ mod tests {
     }
 
     #[test]
-    fn test_does_not_send_or_remove_a_corrupted_record() -> Result<(), Box<dyn std::error::Error>> {
+    fn test_replays_the_next_record_after_corruption() -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("spool");
         let id = Uuid::from_u128(1);
-        let mut queue = Queue::open(path.clone(), MAX_FILE_BYTES, DESTINATION_URL)?;
+        let next_id = Uuid::from_u128(2);
+        let mut queue = Queue::open(
+            path.clone(),
+            MAX_FILE_BYTES,
+            DEFAULT_MAX_FILES,
+            DESTINATION_URL,
+        )?;
         queue.append(&Batch::new(Source::Tetragon, id, b"process".to_vec())?)?;
+        queue.append(&Batch::new(Source::Tetragon, next_id, b"next".to_vec())?)?;
         let entry = queue
             .entries
             .front()
+            .copied()
             .ok_or_else(|| invalid("missing test record"))?;
         let file = entry.path(&path);
         let mut bytes = fs::read(&file)?;
@@ -456,9 +626,81 @@ mod tests {
         fs::write(&file, &bytes)?;
         drop(queue);
 
-        let mut queue = Queue::open(path, MAX_FILE_BYTES, DESTINATION_URL)?;
-        assert!(matches!(queue.front(), Err(error) if error.kind() == ErrorKind::InvalidData));
-        assert_eq!(fs::read(file)?, bytes);
+        let mut queue = Queue::open(
+            path.clone(),
+            MAX_FILE_BYTES,
+            DEFAULT_MAX_FILES,
+            DESTINATION_URL,
+        )?;
+        assert_eq!(queue.front()?.map(|batch| batch.id), Some(next_id));
+        assert!(!file.exists());
+        assert_eq!(fs::read(entry.quarantine_path(&path))?, bytes);
+        assert_eq!(queue.quarantined_total, 1);
+        drop(queue);
+
+        let mut queue = Queue::open(path, MAX_FILE_BYTES, DEFAULT_MAX_FILES, DESTINATION_URL)?;
+        assert_eq!(queue.front()?.map(|batch| batch.id), Some(next_id));
+        queue.acknowledge(next_id)?;
+        assert!(queue.front()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_file_limit_and_truncated_record_on_open() -> Result<(), Box<dyn std::error::Error>> {
+        // Permit only one pending batch file so the byte limit is never reached here.
+        const MAX_FILES: usize = 1;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("spool");
+        let first = Batch::new(Source::Tetragon, Uuid::from_u128(1), b"first".to_vec())?;
+        let second = Batch::new(Source::Tetragon, Uuid::from_u128(2), b"second".to_vec())?;
+        let mut queue = Queue::open(path.clone(), MAX_FILE_BYTES, MAX_FILES, DESTINATION_URL)?;
+        queue.append(&first)?;
+        queue.append(&first)?;
+        assert!(
+            matches!(queue.append(&second), Err(error) if error.kind() == ErrorKind::StorageFull)
+        );
+        let entry = queue
+            .entries
+            .front()
+            .copied()
+            .ok_or_else(|| invalid("missing test record"))?;
+        drop(queue);
+        fs::write(entry.path(&path), [])?;
+
+        let mut queue = Queue::open(path.clone(), MAX_FILE_BYTES, MAX_FILES, DESTINATION_URL)?;
+        assert!(queue.front()?.is_none());
+        assert!(entry.quarantine_path(&path).is_file());
+        queue.append(&second)?;
+        assert_eq!(queue.front()?.map(|batch| batch.id), Some(second.id));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rejects_symlinks_and_non_private_queue_directories()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let directory = tempfile::tempdir()?;
+        let actual = directory.path().join("actual");
+        let alias = directory.path().join("alias");
+        fs::create_dir(&actual)?;
+        symlink(&actual, &alias)?;
+        assert!(Queue::open(alias, MAX_FILE_BYTES, DEFAULT_MAX_FILES, DESTINATION_URL).is_err());
+        assert!(!actual.join(".lock").exists());
+
+        fs::set_permissions(&actual, fs::Permissions::from_mode(0o775))?;
+        assert!(
+            matches!(Queue::open(actual.clone(), MAX_FILE_BYTES, DEFAULT_MAX_FILES, DESTINATION_URL), Err(error) if error.kind() == ErrorKind::PermissionDenied)
+        );
+        assert!(!actual.join(".lock").exists());
+
+        fs::set_permissions(&actual, fs::Permissions::from_mode(0o700))?;
+        let sentinel = directory.path().join("sentinel");
+        fs::write(&sentinel, b"external file")?;
+        symlink(&sentinel, actual.join(".lock"))?;
+        assert!(Queue::open(actual, MAX_FILE_BYTES, DEFAULT_MAX_FILES, DESTINATION_URL).is_err());
+        assert_eq!(fs::read(&sentinel)?, b"external file");
         Ok(())
     }
 }

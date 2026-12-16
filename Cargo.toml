@@ -31,6 +31,9 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 uuid = { version = "1", features = ["v5"] }
 x509-parser = "0.18"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
 [dev-dependencies]
 fastrand = "2"
 tower = { version = "0.5", features = ["util"] }

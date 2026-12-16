@@ -21,6 +21,10 @@ To configure the chart, provide an agent image, the CargoWatch gRPC endpoint, an
 
 The [Dockerfile](Dockerfile) builds a Distroless image by default and provides a `debian` target with a shell for diagnostics.
 
+The spool limits pending batches per input mode by bytes and file count. Set `--spool-max-files` or `CARGOWATCH_AGENT_SPOOL_MAX_FILES` to override the default of 16,384 pending files. On Unix, the spool root must be owned by the agent's effective user and writable only by that user. Its per-agent and per-mode directories must also deny other users access. Use a spool root under trusted parent directories.
+
+Replay moves a corrupt batch to a quarantine file in the same directory and continues with the next batch. The queue uses 16 quarantine slots per mode and replaces an earlier sample when a slot is reused. Each move logs the batch ID, file path and process counter `spool_quarantined_batches_total`.
+
 ### Kubernetes Audit webhook
 
 Start a separate agent process with outbound gRPC credentials and inbound webhook credentials.

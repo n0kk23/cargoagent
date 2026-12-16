@@ -200,7 +200,7 @@ mod tests {
     use super::*;
     use crate::ingest::batch::Batch;
     use crate::ingest::delivery::Receipt;
-    use crate::ingest::spool::{Spool, TEST_SPOOL_LIMIT_BYTES};
+    use crate::ingest::spool::{DEFAULT_MAX_FILES, Spool, TEST_SPOOL_LIMIT_BYTES};
 
     type ReceivedBatches = Arc<Mutex<Vec<(Uuid, Vec<u8>)>>>;
 
@@ -293,13 +293,19 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let batches = ReceivedBatches::default();
         let directory = tempfile::tempdir()?;
-        let path = directory.path().join("spool");
         let unavailable = Arc::new(Sender::new(
             PublisherStub {
                 batches: batches.clone(),
                 fail: true,
             },
-            Spool::open(path.clone(), TEST_SPOOL_LIMIT_BYTES, "test".into()).await?,
+            Spool::open(
+                directory.path().into(),
+                "spool".into(),
+                TEST_SPOOL_LIMIT_BYTES,
+                DEFAULT_MAX_FILES,
+                "test".into(),
+            )
+            .await?,
         ));
         let body = serde_json::to_vec(&audit_event_list(1))?;
 
@@ -315,7 +321,14 @@ mod tests {
                 batches: batches.clone(),
                 fail: false,
             },
-            Spool::open(path, TEST_SPOOL_LIMIT_BYTES, "test".into()).await?,
+            Spool::open(
+                directory.path().into(),
+                "spool".into(),
+                TEST_SPOOL_LIMIT_BYTES,
+                DEFAULT_MAX_FILES,
+                "test".into(),
+            )
+            .await?,
         ));
         assert_eq!(
             post_body(router(Arc::clone(&restarted)), body.clone()).await?,
@@ -341,8 +354,10 @@ mod tests {
                 fail: false,
             },
             Spool::open(
-                directory.path().join("spool"),
+                directory.path().into(),
+                "spool".into(),
                 TEST_SPOOL_LIMIT_BYTES,
+                DEFAULT_MAX_FILES,
                 "test".into(),
             )
             .await?,
@@ -379,13 +394,19 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let batches = ReceivedBatches::default();
         let directory = tempfile::tempdir()?;
-        let path = directory.path().join("spool");
         let sender = Arc::new(Sender::new(
             PublisherStub {
                 batches: batches.clone(),
                 fail: false,
             },
-            Spool::open(path.clone(), TEST_SPOOL_LIMIT_BYTES, "test".into()).await?,
+            Spool::open(
+                directory.path().into(),
+                "spool".into(),
+                TEST_SPOOL_LIMIT_BYTES,
+                DEFAULT_MAX_FILES,
+                "test".into(),
+            )
+            .await?,
         ));
         let body = serde_json::to_vec(&audit_event_list(3))?;
         let id = Uuid::new_v5(&WEBHOOK_BATCH_NAMESPACE, &body);
