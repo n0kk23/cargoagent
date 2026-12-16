@@ -23,7 +23,6 @@ struct ProcessExit {
     signal: Option<String>,
 }
 
-// Serialize only fields used by the backend. Arguments, labels and parent data are excluded.
 #[derive(Deserialize, Serialize)]
 struct Process {
     pod: Option<Pod>,
