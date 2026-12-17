@@ -10,8 +10,6 @@ use crate::ingest::batch::Source;
 use crate::ingest::delivery::{Publisher, Sender};
 use crate::ingest::export::{self, CollectError};
 
-// Older exports and field masks can omit the Hubble UUID.
-const FLOW_NAMESPACE: Uuid = Uuid::from_u128(0x4776_37c8_34f8_4941_abb8_314f_e8ff_6123);
 const BATCH_NAMESPACE: Uuid = Uuid::from_u128(0x6a1f_c2ee_0660_4bc0_81e0_35bb_d24f_902f);
 
 pub(crate) async fn collect<P: Publisher>(
@@ -29,7 +27,7 @@ struct Export {
 
 #[derive(Deserialize)]
 struct Flow {
-    uuid: Option<String>,
+    uuid: String,
     time: Option<Timestamp>,
     #[serde(default, alias = "nodeName")]
     node_name: String,
@@ -166,10 +164,7 @@ fn select(line: &[u8]) -> Option<Vec<u8>> {
         .inspect_err(|_| tracing::warn!("invalid Hubble export record"))
         .ok()?
         .flow?;
-    let id = match flow.uuid {
-        Some(value) => Uuid::parse_str(&value).ok()?,
-        None => Uuid::new_v5(&FLOW_NAMESPACE, line),
-    };
+    let id = Uuid::parse_str(&flow.uuid).ok()?;
     if id.is_nil() || flow.node_name.is_empty() {
         return None;
     }
@@ -246,16 +241,22 @@ mod tests {
                 "protocol":"tcp","verdict":"DROPPED","dropReason":"POLICY_DENIED"
             })
         );
-        record["flow"]["uuid"] = Value::Null;
         record["flow"]["drop_reason_desc"] = json!("");
         record["flow"]["destination"] = json!({"namespace":""});
-        let line = serde_json::to_vec(&record)?;
-        let fallback = select(&line).ok_or("missing fallback ID")?;
-        assert_eq!(select(&line), Some(fallback.clone()));
-        let replay: Value = serde_json::from_slice(&fallback)?;
-        assert_ne!(projected["id"], replay["id"]);
-        assert_eq!(replay.get("dropReason"), Some(&Value::Null));
-        assert_eq!(replay["destination"].get("namespace"), Some(&Value::Null));
+        let bytes = select(&serde_json::to_vec(&record)?).ok_or("missing flow")?;
+        let projected: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(projected.get("dropReason"), Some(&Value::Null));
+        assert_eq!(
+            projected["destination"].get("namespace"),
+            Some(&Value::Null)
+        );
+
+        let mut missing_uuid = record.clone();
+        missing_uuid["flow"]
+            .as_object_mut()
+            .ok_or("missing flow object")?
+            .remove("uuid");
+        assert!(select(&serde_json::to_vec(&missing_uuid)?).is_none());
 
         record["flow"]["IP"] = Value::Null;
         assert!(select(&serde_json::to_vec(&record)?).is_none());
