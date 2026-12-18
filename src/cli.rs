@@ -97,7 +97,7 @@ pub(crate) struct Args {
     hubble_export: Option<PathBuf>,
 
     /// Watch container image usage in Pod statuses for this node.
-    #[arg(long, value_name = "NODE", value_parser = clap::builder::NonEmptyStringValueParser::new(), conflicts_with_all = ["listen", "watch_deployments", "tetragon_export", "hubble_export"])]
+    #[arg(long, value_name = "NODE", value_parser = parse_node, conflicts_with_all = ["listen", "watch_deployments", "tetragon_export", "hubble_export"])]
     watch_pod_images: Option<String>,
 
     /// Also observe image pulls, failures and cache hits reported by the kubelet.
@@ -221,9 +221,17 @@ fn parse_namespace(input: &str) -> Result<String, &'static str> {
 
 fn parse_node(input: &str) -> Result<String, &'static str> {
     const MAX_NODE_NAME_BYTES: usize = 253;
-    if input.len() > MAX_NODE_NAME_BYTES
-        || !input.split('.').all(|part| parse_namespace(part).is_ok())
-    {
+    #[expect(
+        clippy::expect_used,
+        reason = "the fixed DNS subdomain pattern is valid and compiled independently of CLI input"
+    )]
+    static DNS_SUBDOMAIN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$")
+            .expect("the Kubernetes DNS subdomain pattern must compile")
+    });
+
+    // The Kubernetes API applies the length limit to the whole node name.
+    if input.len() > MAX_NODE_NAME_BYTES || !DNS_SUBDOMAIN.is_match(input) {
         return Err("expected a Kubernetes node name");
     }
     Ok(input.to_owned())
