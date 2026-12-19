@@ -7,4 +7,6 @@ exportDirectory: /var/log/tetragon
 
 tetragon:
   exportFilename: tetragon.log
+  # CargoAgent drains uncompressed backups after rotation.
+  exportFileCompress: false
   exportAllowList: '{"event_set":["PROCESS_EXEC","PROCESS_EXIT"]}'

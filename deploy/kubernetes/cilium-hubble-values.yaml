@@ -5,6 +5,8 @@ hubble:
     static:
       enabled: true
       filePath: /var/run/cilium/hubble/events.log
+      # CargoAgent drains uncompressed backups after rotation.
+      fileCompress: false
       fieldMask:
         - uuid
         - time
