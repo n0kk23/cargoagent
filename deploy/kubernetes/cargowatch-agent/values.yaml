@@ -35,6 +35,8 @@ podSecurity:
 
 # Reserve this node-local directory for one CargoWatch agent release.
 spoolDirectory: /var/lib/cargowatch-agent/spool
+# Maximum queued batch bytes per collector. Null uses the agent's default of 512 MiB.
+spoolMaxBytes: null
 
 # Further restrict scheduling to the nodes where Tetragon collection is enabled.
 nodeSelector: {}

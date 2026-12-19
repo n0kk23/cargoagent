@@ -69,6 +69,9 @@ spec:
             - {{ printf "--%s-export=/var/log/%s/%s" $name $name $config.exportFilename | quote }}
             {{- end }}
             - --spool-dir=/var/lib/cargowatch-agent/spool
+            {{- if ne $.Values.spoolMaxBytes nil }}
+            - {{ printf "--spool-max-bytes=%s" (toJson $.Values.spoolMaxBytes) | quote }}
+            {{- end }}
           env:
             - name: CARGOWATCH_NODE_NAME
               valueFrom:

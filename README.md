@@ -64,3 +64,25 @@ kubectl -n cargoagent get pods -l app.kubernetes.io/instance=cargoagent -o wide
 ```
 
 In the CargoWatch REST API, `GET /v1/clusters` should show recent `agentSources` reports for the expected nodes. After a workload generates process events, check that the Tetragon entry in `sourceProgress` shows a recent `lastProcessedBatchAt`.
+
+### Kubernetes API permissions
+
+Enabling `imageObservations.enabled` or `podSecurity.enabled` creates a ServiceAccount and grants it cluster-wide `list` and `watch` on Pods. Enabling `imageObservations.kubeletEvents` alongside image observations adds the same permissions for core Kubernetes Events. The file-based collectors run without a Kubernetes API token. The chart mounts the ServiceAccount token only in the enabled Kubernetes watch containers.
+
+Pod watches request Pods assigned to the agent's node through the `spec.nodeName` field selector. The kubelet Events watch requests Pod events from kubelet across the cluster and filters by node inside CargoAgent. Both filters control which data the collector uses. A token with these RBAC permissions can still list and watch the permitted resources across namespaces. Kubernetes RBAC cannot enforce a node field selector. Namespace-scoped access would require changing the collector to watch specific namespaces instead of making cluster-wide requests.
+
+### Size the node spool and collector resources
+
+Set `spoolMaxBytes` to an integer number of bytes to override the default of 512 MiB of queued batches per collector. For example, `--set spoolMaxBytes=268435456` allows 256 MiB per collector. Multiply by the number of enabled collectors to budget pending batches on each node. Allow extra space for quarantined batches and filesystem overhead.
+
+For a small pilot, start with the resources below. The chart applies them to each enabled collector container. The starting values are based on a four-collector Minikube run with 12,000 HTTP requests, 48 short-lived Pods, and a brief ingest pause. Measure again under your cluster's Pod churn and export rates.
+
+```yaml
+resources:
+  requests:
+    cpu: 50m
+    memory: 16Mi
+  limits:
+    cpu: 250m
+    memory: 32Mi
+```
