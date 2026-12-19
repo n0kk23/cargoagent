@@ -10,8 +10,10 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::batch::{Batch, MAX_PAYLOAD_BYTES, Source};
+use super::export::Checkpoint;
 
 const DESTINATION: &str = "destination";
+const EXPORT_CHECKPOINT: &str = "export-checkpoint";
 const TEMP_PREFIX: &str = ".spool-tmp-";
 const QUARANTINE_PREFIX: &str = "quarantine-";
 const FORMAT_VERSION: u8 = 1;
@@ -77,6 +79,37 @@ impl Spool {
 
     pub(super) async fn acknowledge(&self, id: Uuid) -> io::Result<()> {
         self.on_disk(move |queue| queue.acknowledge(id)).await
+    }
+
+    pub(super) async fn export_checkpoint(&self) -> io::Result<Option<Checkpoint>> {
+        self.on_disk(|queue| {
+            let path = queue.path.join(EXPORT_CHECKPOINT);
+            reject_non_regular_file(&path)?;
+            match fs::read(path) {
+                Ok(bytes) => match serde_json::from_slice(&bytes) {
+                    Ok(checkpoint) => Ok(Some(checkpoint)),
+                    Err(error) => {
+                        tracing::warn!(%error, "Invalid export checkpoint; replaying retained files");
+                        Ok(None)
+                    }
+                },
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            }
+        })
+        .await
+    }
+
+    pub(super) async fn save_export_checkpoint(&self, checkpoint: Checkpoint) -> io::Result<()> {
+        self.on_disk(move |queue| {
+            let bytes = serde_json::to_vec(&checkpoint)?;
+            synced_temp_file(&queue.path, &[&bytes])?
+                .persist(queue.path.join(EXPORT_CHECKPOINT))
+                .map_err(|error| error.error)?;
+            queue.directory_dirty = true;
+            queue.sync_directory()
+        })
+        .await
     }
 
     async fn on_disk<T: Send + 'static>(
@@ -493,6 +526,13 @@ fn load_entries(path: &Path) -> io::Result<VecDeque<Entry>> {
 }
 
 fn write_file(directory: &Path, target: &Path, parts: &[&[u8]]) -> io::Result<()> {
+    synced_temp_file(directory, parts)?
+        .persist_noclobber(target)
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn synced_temp_file(directory: &Path, parts: &[&[u8]]) -> io::Result<tempfile::NamedTempFile> {
     let mut file = tempfile::Builder::new()
         .prefix(TEMP_PREFIX)
         .tempfile_in(directory)?;
@@ -500,9 +540,7 @@ fn write_file(directory: &Path, target: &Path, parts: &[&[u8]]) -> io::Result<()
         file.write_all(part)?;
     }
     file.as_file().sync_all()?;
-    file.persist_noclobber(target)
-        .map_err(|error| error.error)?;
-    Ok(())
+    Ok(file)
 }
 
 fn checksum(id: Uuid, header: &[u8], payload: &[u8]) -> u32 {

@@ -47,7 +47,7 @@ pub(crate) enum DeliveryError<P: StdError + 'static> {
 
 pub(crate) struct Sender<P> {
     publisher: P,
-    spool: Spool,
+    pub(super) spool: Spool,
     queued: Notify,
 }
 

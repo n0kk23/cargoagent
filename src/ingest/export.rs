@@ -1,9 +1,11 @@
+use std::ffi::OsString;
 use std::fs::Metadata;
 use std::io;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::fs::{self, File};
 use tokio::io::{AsyncBufReadExt, AsyncSeekExt, BufReader, SeekFrom};
@@ -12,6 +14,7 @@ use uuid::Uuid;
 
 use super::batch::{Batch, BatchError, MAX_PAYLOAD_BYTES, Source};
 use super::delivery::{Publisher, SendError, Sender};
+use super::spool::Spool;
 
 /// Maximum records per outgoing batch.
 const MAX_BATCH_EVENTS: usize = 500;
@@ -21,6 +24,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub(crate) enum CollectError {
     #[error("could not read the event export")]
     Export(#[from] io::Error),
+    #[error("could not access the export checkpoint: {0}")]
+    Checkpoint(#[source] io::Error),
     #[error(transparent)]
     Send(#[from] SendError<BatchError>),
 }
@@ -33,7 +38,18 @@ pub(crate) async fn collect<P: Publisher>(
     batch_namespace: Uuid,
     select: fn(&[u8]) -> Option<Vec<u8>>,
 ) -> Result<(), CollectError> {
-    let mut export = Export::default();
+    let resume = sender
+        .spool
+        .export_checkpoint()
+        .await
+        .map_err(CollectError::Checkpoint)?
+        .filter(|checkpoint| checkpoint.path == path.as_os_str())
+        .map(|checkpoint| checkpoint.position);
+    let mut export = Export {
+        resume,
+        ..Export::default()
+    };
+    let mut saved = resume;
     let mut buffer = Vec::new();
     let mut payload = Vec::new();
     let mut events = 0;
@@ -45,6 +61,7 @@ pub(crate) async fn collect<P: Publisher>(
     };
 
     loop {
+        let previous = export.complete;
         let line = export.read_line(path, &mut buffer).await?;
         if !reported_ready && export.file.is_some() {
             ready.notify_one();
@@ -63,6 +80,7 @@ pub(crate) async fn collect<P: Publisher>(
                     || payload.len() + record.len() + 1 > MAX_PAYLOAD_BYTES
                 {
                     sender.send(take_batch(&mut payload)).await?;
+                    save_position(&sender.spool, path, previous, &mut saved).await?;
                     events = 0;
                 }
                 payload.extend_from_slice(&record);
@@ -75,9 +93,66 @@ pub(crate) async fn collect<P: Publisher>(
                     sender.send(take_batch(&mut payload)).await?;
                     events = 0;
                 }
+                save_position(&sender.spool, path, export.complete, &mut saved).await?;
                 tokio::time::sleep(POLL_INTERVAL).await;
             }
         }
+    }
+}
+
+async fn save_position(
+    spool: &Spool,
+    path: &Path,
+    complete: Option<Position>,
+    saved: &mut Option<Position>,
+) -> Result<(), CollectError> {
+    if let Some(position) = complete.filter(|position| Some(*position) != *saved) {
+        // The caller has queued every selected line through this boundary. A crash before
+        // the checkpoint is durable can replay lines, but cannot skip unqueued records.
+        spool
+            .save_export_checkpoint(Checkpoint {
+                path: path.as_os_str().to_owned(),
+                position,
+            })
+            .await
+            .map_err(CollectError::Checkpoint)?;
+        *saved = Some(position);
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct Checkpoint {
+    path: OsString,
+    position: Position,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+struct Position {
+    identity: FileIdentity,
+    offset: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+    created: Option<SystemTime>,
+}
+
+impl FileIdentity {
+    fn from_metadata(metadata: &Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            created: metadata.created().ok(),
+        }
+    }
+
+    fn matches(self, metadata: &Metadata) -> bool {
+        // An inode can be reused once the previous file is no longer open. Without
+        // creation time, replay from the oldest retained file to avoid skipping data.
+        self.created.is_some() && self == Self::from_metadata(metadata)
     }
 }
 
@@ -106,12 +181,13 @@ enum ReadLine {
 struct Export {
     file: Option<OpenExport>,
     oversized: bool,
+    resume: Option<Position>,
+    complete: Option<Position>,
 }
 
 struct OpenExport {
     reader: BufReader<File>,
-    device: u64,
-    inode: u64,
+    identity: FileIdentity,
     offset: u64,
     rotation: Option<Rotation>,
 }
@@ -155,6 +231,33 @@ async fn file_metadata(path: &Path) -> io::Result<Option<Metadata>> {
     }
 }
 
+async fn archives(active: &Path) -> io::Result<Vec<(Rotation, PathBuf, Metadata)>> {
+    let directory = active
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut entries = match fs::read_dir(directory).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut archives = Vec::new();
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        let Some(stamp) = rotation(active, &path) else {
+            continue;
+        };
+        match entry.metadata().await {
+            Ok(metadata) if metadata.is_file() => archives.push((stamp, path, metadata)),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    archives.sort_unstable_by_key(|(stamp, _, _)| *stamp);
+    Ok(archives)
+}
+
 impl OpenExport {
     async fn open(
         path: &Path,
@@ -178,61 +281,76 @@ impl OpenExport {
         }
         Ok(Some(Self {
             reader: BufReader::new(file),
-            device: metadata.dev(),
-            inode: metadata.ino(),
+            identity: FileIdentity::from_metadata(&metadata),
             offset: 0,
             rotation,
         }))
     }
 
-    async fn successor(
-        &self,
-        active: &Path,
-        active_metadata: &Metadata,
-        previous: &Metadata,
-    ) -> io::Result<Option<Self>> {
-        let directory = active
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut entries = fs::read_dir(directory).await?;
-        let mut lower_bound = self.rotation;
-        let mut archives = Vec::new();
-        while let Some(entry) = entries.next_entry().await? {
-            let path = entry.path();
-            let Some(stamp) = rotation(active, &path) else {
-                continue;
-            };
-            let metadata = match entry.metadata().await {
-                Ok(metadata) if metadata.is_file() => metadata,
-                Ok(_) => continue,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            if same_file(&metadata, previous) {
-                lower_bound = Some(stamp);
-            } else {
-                archives.push((stamp, path, metadata));
+    async fn start(active: &Path, resume: Option<Position>) -> io::Result<Option<Self>> {
+        let expected = file_metadata(active).await?;
+        let archives = archives(active).await?;
+        let current = file_metadata(active).await?;
+        if !same_active(current.as_ref(), expected.as_ref()) {
+            return Ok(None);
+        }
+
+        let candidates = archives
+            .iter()
+            .map(|(stamp, path, metadata)| (Some(*stamp), path.as_path(), metadata))
+            .chain(current.as_ref().map(|metadata| (None, active, metadata)));
+        if let Some(position) = resume {
+            if let Some((stamp, path, metadata)) = candidates.clone().find(|(_, _, metadata)| {
+                position.offset <= metadata.len() && position.identity.matches(metadata)
+            }) {
+                let Some(mut file) = Self::open(path, metadata, stamp).await? else {
+                    return Ok(None);
+                };
+                file.reader.seek(SeekFrom::Start(position.offset)).await?;
+                file.offset = position.offset;
+                return Ok(Some(file));
+            }
+            if let Some((_, path, _)) = candidates.clone().next() {
+                tracing::warn!(path = %path.display(), "Export checkpoint could not be located; replaying retained files");
             }
         }
 
+        // On first start or after losing the checkpoint file, recover every retained line.
+        for (stamp, path, metadata) in candidates {
+            if let Some(file) = Self::open(path, metadata, stamp).await? {
+                return Ok(Some(file));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn successor(
+        &self,
+        active: &Path,
+        active_metadata: Option<&Metadata>,
+        previous: &Metadata,
+    ) -> io::Result<Option<Self>> {
+        let archives = archives(active).await?;
+        let lower_bound = archives
+            .iter()
+            .find(|(_, _, metadata)| same_file(metadata, previous))
+            .map(|(stamp, _, _)| *stamp)
+            .or(self.rotation);
+
         // If another rotation changed the directory during the scan, re-scan before
         // choosing a successor. Keep the old descriptor open until a successor is open.
-        let Some(current) = file_metadata(active).await? else {
-            return Ok(None);
-        };
-        if !same_file(&current, active_metadata) {
+        let current = file_metadata(active).await?;
+        if !same_active(current.as_ref(), active_metadata) {
             return Ok(None);
         }
 
-        archives.sort_unstable_by_key(|(stamp, _, _)| *stamp);
         for (stamp, path, metadata) in archives {
             let follows_previous = if let Some(lower_bound) = lower_bound {
                 stamp > lower_bound
             } else {
                 // The exporter can remove the previous archive while we still hold it
                 // open. Its last write separates retained successors from older files.
-                metadata.modified()? >= previous.modified()?
+                !same_file(&metadata, previous) && metadata.modified()? >= previous.modified()?
             };
             if follows_previous
                 && let Some(next) = Self::open(&path, &metadata, Some(stamp)).await?
@@ -240,12 +358,20 @@ impl OpenExport {
                 return Ok(Some(next));
             }
         }
-        Self::open(active, &current, None).await
+        if let Some(current) = current {
+            Self::open(active, &current, None).await
+        } else {
+            Ok(None)
+        }
     }
 }
 
 fn same_file(left: &Metadata, right: &Metadata) -> bool {
-    (left.dev(), left.ino()) == (right.dev(), right.ino())
+    FileIdentity::from_metadata(left) == FileIdentity::from_metadata(right)
+}
+
+fn same_active(left: Option<&Metadata>, right: Option<&Metadata>) -> bool {
+    left.map(FileIdentity::from_metadata) == right.map(FileIdentity::from_metadata)
 }
 
 impl Export {
@@ -254,10 +380,7 @@ impl Export {
             let file = if let Some(file) = &mut self.file {
                 file
             } else {
-                let Some(metadata) = file_metadata(path).await? else {
-                    return Ok(ReadLine::Pending);
-                };
-                let Some(file) = OpenExport::open(path, &metadata, None).await? else {
+                let Some(file) = OpenExport::start(path, self.resume).await? else {
                     return Ok(ReadLine::Pending);
                 };
                 self.file.insert(file)
@@ -265,23 +388,26 @@ impl Export {
 
             let bytes = file.reader.fill_buf().await?;
             if bytes.is_empty() {
-                let Some(metadata) = file_metadata(path).await? else {
-                    return Ok(ReadLine::Pending);
-                };
-                if (metadata.dev(), metadata.ino()) != (file.device, file.inode) {
+                let metadata = file_metadata(path).await?;
+                if let Some(metadata) = metadata
+                    .as_ref()
+                    .filter(|metadata| FileIdentity::from_metadata(metadata) == file.identity)
+                {
+                    if metadata.len() >= file.offset {
+                        return Ok(ReadLine::Pending);
+                    }
+                    file.reader.seek(SeekFrom::Start(0)).await?;
+                    file.offset = 0;
+                } else {
                     let previous = file.reader.get_ref().metadata().await?;
                     if previous.len() > file.offset {
                         continue;
                     }
-                    let Some(next) = file.successor(path, &metadata, &previous).await? else {
+                    let Some(next) = file.successor(path, metadata.as_ref(), &previous).await?
+                    else {
                         return Ok(ReadLine::Pending);
                     };
                     self.file = Some(next);
-                } else if metadata.len() < file.offset {
-                    file.reader.seek(SeekFrom::Start(0)).await?;
-                    file.offset = 0;
-                } else {
-                    return Ok(ReadLine::Pending);
                 }
                 line.clear();
                 self.oversized = false;
@@ -303,6 +429,10 @@ impl Export {
             file.offset += consumed as u64;
 
             if newline.is_some() {
+                self.complete = Some(Position {
+                    identity: file.identity,
+                    offset: file.offset,
+                });
                 return Ok(if std::mem::take(&mut self.oversized) {
                     ReadLine::Oversized
                 } else {
@@ -315,9 +445,73 @@ impl Export {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+    use std::future::{Future, ready};
+
     use tokio::io::AsyncWriteExt;
 
     use super::*;
+    use crate::ingest::delivery::Receipt;
+    use crate::ingest::spool::TEST_SPOOL_LIMIT_BYTES;
+
+    // Use one queued file so the collector has to wait before persisting the next batch.
+    const SINGLE_BATCH_QUEUE_FILES: usize = 1;
+    // Bound the fixture's wait for the disk checkpoint, in seconds.
+    const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(5);
+
+    struct PublisherStub;
+
+    impl Publisher for PublisherStub {
+        type Error = Infallible;
+
+        fn publish(
+            &self,
+            batch: Batch,
+        ) -> impl Future<Output = Result<Receipt, Self::Error>> + Send {
+            ready(Ok(Receipt {
+                batch_id: batch.id,
+                duplicate: false,
+            }))
+        }
+    }
+
+    async fn open_sender(directory: &Path) -> io::Result<Sender<PublisherStub>> {
+        let spool = Spool::open(
+            directory.to_owned(),
+            "spool".into(),
+            TEST_SPOOL_LIMIT_BYTES,
+            SINGLE_BATCH_QUEUE_FILES,
+            "test".into(),
+        )
+        .await?;
+        Ok(Sender::new(PublisherStub, spool))
+    }
+
+    fn select_all(line: &[u8]) -> Option<Vec<u8>> {
+        (!line.is_empty()).then(|| line.to_vec())
+    }
+
+    async fn collect_until_checkpoint(
+        path: &Path,
+        sender: &Sender<PublisherStub>,
+    ) -> Result<Checkpoint, Box<dyn std::error::Error>> {
+        let ready = Notify::new();
+        let checkpoint = async {
+            loop {
+                if let Some(checkpoint) = sender.spool.export_checkpoint().await? {
+                    return Ok::<_, io::Error>(checkpoint);
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            result = collect(path, sender, &ready, Source::Tetragon, Uuid::from_u128(1), select_all) => {
+                result?;
+                Err(io::Error::other("export collector stopped").into())
+            }
+            result = tokio::time::timeout(CHECKPOINT_TIMEOUT, checkpoint) => Ok(result??),
+        }
+    }
 
     #[test]
     fn test_preserves_tetragon_batch_source_id_and_payload()
@@ -395,7 +589,6 @@ mod tests {
         ] {
             let dir = tempfile::tempdir()?;
             let path = dir.path().join(name);
-            fs::write(dir.path().join(first), b"before startup\n").await?;
             fs::write(&path, b"start\ntail\n").await?;
             let mut export = Export::default();
             let mut line = Vec::new();
@@ -405,6 +598,7 @@ mod tests {
             ));
             assert_eq!(line, b"start");
 
+            fs::write(dir.path().join(first), b"older archive\n").await?;
             fs::rename(&path, dir.path().join(second)).await?;
             fs::write(dir.path().join(third), b"intermediate\npartial").await?;
             fs::write(&path, b"current\n").await?;
@@ -429,6 +623,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_resumes_after_queue_backpressure_and_rotation_during_restart()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events.log");
+        let first_archive = dir.path().join("events-2026-12-19T05-19-01.000.log");
+        let second_archive = dir.path().join("events-2026-12-19T05-19-02.000.log");
+        let queued = "queued\n".repeat(MAX_BATCH_EVENTS);
+        fs::write(&path, format!("{queued}uncommitted\n")).await?;
+
+        let sender = open_sender(dir.path()).await?;
+        let checkpoint = collect_until_checkpoint(&path, &sender).await?;
+        assert_eq!(checkpoint.position.offset, queued.len() as u64);
+        let batch = sender
+            .spool
+            .front()
+            .await?
+            .ok_or_else(|| io::Error::other("expected queued export batch"))?;
+        assert_eq!(batch.payload, queued.as_bytes());
+        drop(sender);
+
+        fs::rename(&path, &first_archive).await?;
+        fs::write(&second_archive, b"later archive\n").await?;
+        let sender = open_sender(dir.path()).await?;
+        assert_eq!(
+            sender.spool.front().await?.map(|batch| batch.id),
+            Some(batch.id)
+        );
+        let saved = sender
+            .spool
+            .export_checkpoint()
+            .await?
+            .ok_or_else(|| io::Error::other("expected persisted export checkpoint"))?;
+        assert!(saved.position == checkpoint.position);
+        let mut export = Export {
+            resume: Some(saved.position),
+            ..Export::default()
+        };
+        let mut line = Vec::new();
+        if saved.position.identity.created.is_none() {
+            // Filesystems without creation times replay the archive from its start.
+            for _ in 0..MAX_BATCH_EVENTS {
+                assert!(matches!(
+                    export.read_line(&path, &mut line).await?,
+                    ReadLine::Complete
+                ));
+                assert_eq!(line, b"queued");
+                line.clear();
+            }
+        }
+        for expected in [b"uncommitted".as_slice(), b"later archive"] {
+            assert!(matches!(
+                export.read_line(&path, &mut line).await?,
+                ReadLine::Complete
+            ));
+            assert_eq!(line, expected);
+            line.clear();
+        }
+        assert!(matches!(
+            export.read_line(&path, &mut line).await?,
+            ReadLine::Pending
+        ));
+
+        fs::write(&path, b"active\n").await?;
+        assert!(matches!(
+            export.read_line(&path, &mut line).await?,
+            ReadLine::Complete
+        ));
+        assert_eq!(line, b"active");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_reads_retained_successor_after_open_archive_is_removed() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("events.log");
@@ -438,14 +704,9 @@ mod tests {
         let current_time = old_time + Duration::from_secs(1);
         let next_time = current_time + Duration::from_secs(1);
 
-        for (path, content, time) in [
-            (&old, b"old\n".as_slice(), old_time),
-            (&path, b"open\n", current_time),
-            (&successor, b"retained\n", next_time),
-        ] {
-            fs::write(path, content).await?;
-            std::fs::File::open(path)?.set_times(std::fs::FileTimes::new().set_modified(time))?;
-        }
+        fs::write(&path, b"open\n").await?;
+        std::fs::File::open(&path)?
+            .set_times(std::fs::FileTimes::new().set_modified(current_time))?;
         let mut export = Export::default();
         let mut line = Vec::new();
         assert!(matches!(
@@ -454,6 +715,13 @@ mod tests {
         ));
         assert_eq!(line, b"open");
 
+        for (path, content, time) in [
+            (&old, b"old\n".as_slice(), old_time),
+            (&successor, b"retained\n", next_time),
+        ] {
+            fs::write(path, content).await?;
+            std::fs::File::open(path)?.set_times(std::fs::FileTimes::new().set_modified(time))?;
+        }
         fs::remove_file(&path).await?;
         fs::write(&path, b"current\n").await?;
         for expected in [b"retained".as_slice(), b"current"] {
