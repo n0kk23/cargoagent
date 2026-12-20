@@ -11,6 +11,9 @@ endpoint: ""
 # The client certificate URI SAN must be urn:cargowatch:agent:<registered-agent-uuid>.
 tlsSecretName: ""
 
+# Override the agent's default of 5 seconds to open the TCP connection for gRPC.
+connectTimeoutSeconds: null
+
 # Override the agent's default of 300 seconds between reports.
 reportIntervalSeconds: null
 

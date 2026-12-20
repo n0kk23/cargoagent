@@ -16,6 +16,7 @@ use crate::webhook::WebhookConfig;
 
 const DEFAULT_REPORT_INTERVAL_SECONDS: i32 = 300;
 const DEFAULT_IMPORT_TIMEOUT_SECONDS: u64 = 25;
+const DEFAULT_CONNECT_TIMEOUT_SECONDS: u64 = 5;
 
 #[derive(Parser)]
 #[command(about = "Collect and deliver Kubernetes events to CargoWatch")]
@@ -23,6 +24,15 @@ pub(crate) struct Args {
     /// HTTPS address of the gRPC ingest service
     #[arg(long)]
     pub(crate) endpoint: String,
+
+    /// Maximum seconds to open the TCP connection for gRPC
+    #[arg(
+        long,
+        env = "CARGOWATCH_AGENT_CONNECT_TIMEOUT_SECONDS",
+        default_value_t = DEFAULT_CONNECT_TIMEOUT_SECONDS,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub(crate) connect_timeout_seconds: u64,
 
     /// CA certificate used to verify the ingest server
     #[arg(long)]

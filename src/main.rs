@@ -69,8 +69,13 @@ async fn main() -> ExitCode {
 
 async fn run(mut args: Args) -> Result<(), RunError> {
     let input = args.input()?;
-    let publisher =
-        GrpcPublisher::from_pem_files(args.endpoint.clone(), &args.ca, &args.cert, &args.key)?;
+    let publisher = GrpcPublisher::from_pem_files(
+        args.endpoint.clone(),
+        &args.ca,
+        &args.cert,
+        &args.key,
+        Duration::from_secs(args.connect_timeout_seconds),
+    )?;
     let spool = Spool::open(
         args.spool_dir,
         Path::new(&publisher.agent_id.to_string()).join(input.spool_name()),

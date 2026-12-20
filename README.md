@@ -74,6 +74,8 @@ kubectl -n cargoagent get pods -l app.kubernetes.io/instance=cargoagent -o wide
 
 In the CargoWatch REST API, `GET /v1/clusters` should show recent `agentSources` reports for the expected nodes. After a workload generates process events, check that the Tetragon entry in `sourceProgress` shows a recent `lastProcessedBatchAt`.
 
+CargoAgent allows 5 seconds by default to open the TCP connection for gRPC. Set `connectTimeoutSeconds` in Helm, or use `--connect-timeout-seconds` or `CARGOWATCH_AGENT_CONNECT_TIMEOUT_SECONDS` when running the binary directly. The connection timeout lets the agent retry if a replica disappears before the connection completes. Individual RPC attempts have a separate 15-second deadline, and the agent retains batches in its spool until it receives a receipt.
+
 ### Kubernetes API permissions
 
 Enabling `imageObservations.enabled` or `podSecurity.enabled` creates a ServiceAccount and grants it cluster-wide `list` and `watch` on Pods. Enabling `imageObservations.kubeletEvents` alongside image observations adds the same permissions for core Kubernetes Events. The file-based collectors run without a Kubernetes API token. The chart mounts the ServiceAccount token only in the enabled Kubernetes watch containers.

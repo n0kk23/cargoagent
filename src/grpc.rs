@@ -106,6 +106,7 @@ impl GrpcPublisher {
         ca: &Path,
         certificate: &Path,
         key: &Path,
+        connect_timeout: Duration,
     ) -> Result<Self, GrpcError> {
         let ca = fs::read(ca).map_err(GrpcError::CaFile)?;
         let certificate = fs::read(certificate).map_err(GrpcError::CertificateFile)?;
@@ -121,7 +122,12 @@ impl GrpcPublisher {
         }
         Ok(Self {
             agent_id,
-            channel: endpoint.tls_config(tls)?.connect_lazy(),
+            // An RPC can time out while the shared lazy channel is still dialing
+            // an endpoint that disappeared during a rollout.
+            channel: endpoint
+                .connect_timeout(connect_timeout)
+                .tls_config(tls)?
+                .connect_lazy(),
         })
     }
 

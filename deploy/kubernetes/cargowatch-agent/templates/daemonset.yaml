@@ -59,6 +59,9 @@ spec:
           image: {{ required "image must reference a CargoWatch agent image" $.Values.image | quote }}
           args:
             - {{ printf "--endpoint=%s" (required "endpoint must point to the CargoWatch gRPC service" $.Values.endpoint) | quote }}
+            {{- if ne $.Values.connectTimeoutSeconds nil }}
+            - {{ printf "--connect-timeout-seconds=%s" (toJson $.Values.connectTimeoutSeconds) | quote }}
+            {{- end }}
             - --ca=/etc/cargowatch/tls/ca.crt
             - --cert=/etc/cargowatch/tls/tls.crt
             - --key=/etc/cargowatch/tls/tls.key
