@@ -1,5 +1,8 @@
-# Agent image, including its tag or digest. Build with the repository root as context.
+# Agent image, including its tag or digest, in a registry reachable by workers.
 image: ""
+
+# Existing registry credential Secrets in the release namespace.
+imagePullSecrets: []
 
 # HTTPS address of the CargoWatch gRPC ingest service, including its port.
 endpoint: ""

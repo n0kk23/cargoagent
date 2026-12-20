@@ -12,29 +12,36 @@ CargoWatch uses the agent certificate to identify the source cluster. A message 
 
 ## Deploy with Helm
 
-This example enables Tetragon process events. Run the commands from the repository root with Docker, Helm 3 and `kubectl` configured for the monitored cluster. The agent namespace must allow the chart's `hostPath` mounts and root UID. You'll also need a running CargoWatch instance with an enabled cluster record and a gRPC endpoint reachable from the worker nodes.
+This example enables Tetragon process events. Run the commands from the repository root with Helm 3 and `kubectl` configured for the monitored cluster. The agent namespace must allow the chart's `hostPath` mounts and root UID. Provide a running CargoWatch instance with an enabled cluster record and a gRPC endpoint reachable from the worker nodes. The same image can run in different installations because the chart supplies the endpoint and mounts the operator's TLS Secret at runtime.
 
-### 1. Build and publish the agent image
+### 1. Choose an agent image
 
-Use a registry the nodes can pull from. Match `--platform` to the worker architecture, or pass both platforms for a mixed cluster.
+Set `agent_image` to a published image in a registry the workers can reach.
 
 ```sh
-agent_image=registry.example.com/cargoagent:deploy
+agent_image=registry.example.com/cargoagent:1.2.3
+```
+
+If you build and publish the image yourself, use Docker and match `--platform` to the worker architecture, or pass both platforms for a mixed cluster.
+
+```sh
 docker buildx build --platform linux/amd64 --tag "$agent_image" --push .
 ```
 
-### 2. Register the agent and create its TLS Secret
+### 2. Register the agent and supply its TLS Secret
 
 Prepare the CA certificate that verifies the CargoWatch gRPC server (`ca.crt`), an agent client certificate chain trusted by CargoWatch (`tls.crt`) and its private key (`tls.key`). The client certificate must have a URI SAN of `urn:cargowatch:agent:<agent_id>` with a UUID as the agent ID. The DaemonSet uses this identity on all its nodes.
 
 Using an authenticated CargoWatch session with permission to register agents, send `PUT /v1/clusters/<cluster_id>/agents/<agent_id>` to the CargoWatch REST API with an empty body. Use the enabled cluster's UUID and the UUID from the certificate. A successful request returns HTTP `204`.
 
+Use an existing Secret in the release namespace with the three keys above, or create it from your PEM files. Use your Secret's name as `tlsSecretName` in the Helm command.
+
 ```sh
 kubectl create namespace cargoagent --dry-run=client -o yaml | kubectl apply -f -
 kubectl -n cargoagent create secret generic cargoagent-tls \
-  --from-file=ca.crt=./ca.crt \
-  --from-file=tls.crt=./tls.crt \
-  --from-file=tls.key=./tls.key
+  --from-file=ca.crt=/path/to/server-ca.pem \
+  --from-file=tls.crt=/path/to/agent-chain.pem \
+  --from-file=tls.key=/path/to/agent-key.pem
 ```
 
 ### 3. Configure the Tetragon exporter
@@ -52,6 +59,8 @@ kubectl -n kube-system rollout status daemonset/tetragon --timeout=5m
 ### 4. Install and verify CargoAgent
 
 Replace the example address with your CargoWatch gRPC ingest endpoint. Tetragon is enabled by default. Use the [chart values](deploy/kubernetes/cargowatch-agent/values.yaml) to select other collectors or restrict collection to specific workers.
+
+If your registry requires credentials, reference an existing registry Secret in the release namespace with `--set-string 'imagePullSecrets[0].name=registry-credentials'`.
 
 ```sh
 helm upgrade --install cargoagent ./deploy/kubernetes/cargowatch-agent \
