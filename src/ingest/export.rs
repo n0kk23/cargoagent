@@ -79,7 +79,7 @@ pub(crate) async fn collect<P: Publisher>(
                 if events == MAX_BATCH_EVENTS
                     || payload.len() + record.len() + 1 > MAX_PAYLOAD_BYTES
                 {
-                    sender.send(take_batch(&mut payload)).await?;
+                    sender.write(take_batch(&mut payload)).await?;
                     save_position(&sender.spool, path, previous, &mut saved).await?;
                     events = 0;
                 }
@@ -90,7 +90,7 @@ pub(crate) async fn collect<P: Publisher>(
             ReadLine::Oversized => tracing::warn!("export line exceeds the ingest limit"),
             ReadLine::Pending => {
                 if events > 0 {
-                    sender.send(take_batch(&mut payload)).await?;
+                    sender.write(take_batch(&mut payload)).await?;
                     events = 0;
                 }
                 save_position(&sender.spool, path, export.complete, &mut saved).await?;

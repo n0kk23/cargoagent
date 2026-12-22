@@ -158,7 +158,7 @@ async fn accept<P: Publisher>(State(sender): State<Arc<Sender<P>>>, body: Bytes)
         return StatusCode::BAD_REQUEST;
     };
 
-    match timeout(QUEUE_TIMEOUT, sender.send(batch)).await {
+    match timeout(QUEUE_TIMEOUT, sender.write(batch)).await {
         Ok(Ok(id)) => {
             tracing::debug!(batch_id = %id, "Audit webhook batch queued");
             StatusCode::NO_CONTENT
@@ -411,7 +411,7 @@ mod tests {
         let body = serde_json::to_vec(&audit_event_list(3))?;
         let id = Uuid::new_v5(&WEBHOOK_BATCH_NAMESPACE, &body);
         sender
-            .send(AuditBatch::new(id, b"conflicting payload".to_vec())?)
+            .write(AuditBatch::new(id, b"conflicting payload".to_vec())?)
             .await?;
 
         assert_eq!(

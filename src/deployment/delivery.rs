@@ -35,7 +35,7 @@ pub(super) async fn publish<P: Publisher>(
     sender: &Sender<P>,
     change: &Transition,
 ) -> Result<(), SendError<PrepareError>> {
-    let id = match sender.send(change).await {
+    let id = match sender.write(change).await {
         Ok(id) => id,
         Err(SendError::Prepare(PrepareError::Batch(BatchError::PayloadTooLarge))) => {
             let id = batch_id(

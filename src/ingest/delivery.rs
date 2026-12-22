@@ -60,7 +60,7 @@ impl<P: Publisher> Sender<P> {
         }
     }
 
-    pub(crate) async fn send<T>(&self, event: T) -> Result<Uuid, SendError<T::Error>>
+    pub(crate) async fn write<T>(&self, event: T) -> Result<Uuid, SendError<T::Error>>
     where
         T: TryInto<Batch>,
         T::Error: StdError + 'static,
@@ -236,7 +236,7 @@ mod tests {
         let newer = Uuid::from_u128(2);
         let payload = vec![b'a'; MAX_PAYLOAD_BYTES];
         sender
-            .send(AuditBatch::new(older, payload.clone())?)
+            .write(AuditBatch::new(older, payload.clone())?)
             .await?;
         let receipt = sender
             .import(AuditBatch::new(newer, payload)?.into())
@@ -271,7 +271,7 @@ mod tests {
         let sender = Sender::new(RecordingPublisher::default(), spool);
         let id = Uuid::from_u128(1);
         let payload = b"audit".to_vec();
-        sender.send(AuditBatch::new(id, payload.clone())?).await?;
+        sender.write(AuditBatch::new(id, payload.clone())?).await?;
         let record = fs::read_dir(path)?
             .collect::<io::Result<Vec<_>>>()?
             .into_iter()
@@ -329,7 +329,7 @@ mod tests {
             .await?,
         );
         let batch = AuditBatch::new(id, payload)?;
-        assert_eq!(sender.send(batch).await?, id);
+        assert_eq!(sender.write(batch).await?, id);
         assert!(matches!(
             sender.flush(id).await,
             Err(DeliveryError::ReceiptMismatch)
@@ -403,7 +403,7 @@ mod tests {
             .await?,
         );
         sender
-            .send(AuditBatch::new(id, b"persisted audit".to_vec())?)
+            .write(AuditBatch::new(id, b"persisted audit".to_vec())?)
             .await?;
         assert!(!sender.replay().await);
         assert_eq!(sender.spool.front().await?.map(|batch| batch.id), Some(id));
@@ -449,7 +449,7 @@ mod tests {
         let id = Uuid::from_u128(1);
         let scenario = async {
             sender
-                .send(AuditBatch::new(id, b"persisted audit".to_vec())?)
+                .write(AuditBatch::new(id, b"persisted audit".to_vec())?)
                 .await?;
             sender.publisher.observed.notified().await;
             assert_eq!(sender.spool.front().await?.map(|batch| batch.id), Some(id));

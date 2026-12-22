@@ -103,7 +103,7 @@ async fn watch_pods<P: Publisher>(
                     }
                     Err(error) => return Err(error.into()),
                 };
-                sender.send(batch).await?;
+                sender.write(batch).await?;
                 snapshots.insert(uid, id);
             }
             Ok(watcher::Event::Delete(pod)) => {

@@ -120,7 +120,7 @@ pub(crate) async fn watch<P: Publisher>(
                     let id = Uuid::new_v5(&BATCH_NAMESPACE, &payload);
                     match Batch::new(Source::PodSecurity, id, payload) {
                         Ok(batch) => {
-                            sender.send(batch).await?;
+                            sender.write(batch).await?;
                         }
                         Err(BatchError::PayloadTooLarge) => tracing::warn!(
                             pod_uid = uid,
