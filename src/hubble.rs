@@ -7,17 +7,17 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::ingest::batch::Source;
-use crate::ingest::delivery::{Publisher, Sender};
+use crate::ingest::delivery::{DeliveryQueue, Publisher};
 use crate::ingest::export::{self, CollectError};
 
 const BATCH_NAMESPACE: Uuid = Uuid::from_u128(0x6a1f_c2ee_0660_4bc0_81e0_35bb_d24f_902f);
 
 pub(crate) async fn collect<P: Publisher>(
     path: &Path,
-    sender: &Sender<P>,
+    queue: &DeliveryQueue<P>,
     ready: &Notify,
 ) -> Result<(), CollectError> {
-    export::collect(path, sender, ready, Source::Hubble, BATCH_NAMESPACE, select).await
+    export::collect(path, queue, ready, Source::Hubble, BATCH_NAMESPACE, select).await
 }
 
 #[derive(Deserialize)]

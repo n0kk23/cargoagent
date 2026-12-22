@@ -45,13 +45,13 @@ pub(crate) enum DeliveryError<P: StdError + 'static> {
     Spool(#[from] io::Error),
 }
 
-pub(crate) struct Sender<P> {
+pub(crate) struct DeliveryQueue<P> {
     publisher: P,
     pub(super) spool: Spool,
     queued: Notify,
 }
 
-impl<P: Publisher> Sender<P> {
+impl<P: Publisher> DeliveryQueue<P> {
     pub(crate) fn new(publisher: P, spool: Spool) -> Self {
         Self {
             publisher,
@@ -221,7 +221,7 @@ mod tests {
         // Room for one maximum-sized payload and its header, in bytes.
         const SINGLE_BATCH_QUEUE_BYTES: u64 = MAX_PAYLOAD_BYTES as u64 + 64;
         let directory = tempfile::tempdir()?;
-        let sender = Sender::new(
+        let queue = DeliveryQueue::new(
             RecordingPublisher::default(),
             Spool::open(
                 directory.path().into(),
@@ -235,23 +235,23 @@ mod tests {
         let older = Uuid::from_u128(1);
         let newer = Uuid::from_u128(2);
         let payload = vec![b'a'; MAX_PAYLOAD_BYTES];
-        sender
+        queue
             .write(AuditBatch::new(older, payload.clone())?)
             .await?;
-        let receipt = sender
+        let receipt = queue
             .import(AuditBatch::new(newer, payload)?.into())
             .await?
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         assert_eq!(receipt.batch_id, newer);
         assert_eq!(
-            sender
+            queue
                 .publisher
                 .0
                 .into_inner()
                 .map_err(|_| io::Error::other("recording lock poisoned"))?,
             [older, newer],
         );
-        assert!(sender.spool.front().await?.is_none());
+        assert!(queue.spool.front().await?.is_none());
         Ok(())
     }
 
@@ -268,10 +268,10 @@ mod tests {
             "test".into(),
         )
         .await?;
-        let sender = Sender::new(RecordingPublisher::default(), spool);
+        let queue = DeliveryQueue::new(RecordingPublisher::default(), spool);
         let id = Uuid::from_u128(1);
         let payload = b"audit".to_vec();
-        sender.write(AuditBatch::new(id, payload.clone())?).await?;
+        queue.write(AuditBatch::new(id, payload.clone())?).await?;
         let record = fs::read_dir(path)?
             .collect::<io::Result<Vec<_>>>()?
             .into_iter()
@@ -283,10 +283,10 @@ mod tests {
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         fs::write(record, [])?;
 
-        let receipt = sender.import(AuditBatch::new(id, payload)?.into()).await?;
+        let receipt = queue.import(AuditBatch::new(id, payload)?.into()).await?;
         assert_eq!(receipt.map(|receipt| receipt.batch_id), Some(id));
         assert_eq!(
-            sender
+            queue
                 .publisher
                 .0
                 .into_inner()
@@ -317,7 +317,7 @@ mod tests {
         let id = Uuid::from_u128(rng.u128(1..));
         let payload = vec![rng.u8(..)];
         let directory = tempfile::tempdir()?;
-        let sender = Sender::new(
+        let queue = DeliveryQueue::new(
             PublisherStub(Uuid::nil()),
             Spool::open(
                 directory.path().into(),
@@ -329,14 +329,14 @@ mod tests {
             .await?,
         );
         let batch = AuditBatch::new(id, payload)?;
-        assert_eq!(sender.write(batch).await?, id);
+        assert_eq!(queue.write(batch).await?, id);
         assert!(matches!(
-            sender.flush(id).await,
+            queue.flush(id).await,
             Err(DeliveryError::ReceiptMismatch)
         ));
-        drop(sender);
+        drop(queue);
 
-        let sender = Sender::new(
+        let queue = DeliveryQueue::new(
             PublisherStub(id),
             Spool::open(
                 directory.path().into(),
@@ -347,13 +347,13 @@ mod tests {
             )
             .await?,
         );
-        let receipt = sender
+        let receipt = queue
             .flush(id)
             .await?
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         assert_eq!(receipt.batch_id, id);
         assert!(receipt.duplicate);
-        assert!(sender.flush(id).await?.is_none());
+        assert!(queue.flush(id).await?.is_none());
         Ok(())
     }
 
@@ -388,7 +388,7 @@ mod tests {
     -> Result<(), Box<dyn StdError>> {
         let directory = tempfile::tempdir()?;
         let id = Uuid::from_u128(1);
-        let sender = Sender::new(
+        let queue = DeliveryQueue::new(
             RecoveringPublisher {
                 available: AtomicBool::new(false),
                 observed: Notify::new(),
@@ -402,14 +402,14 @@ mod tests {
             )
             .await?,
         );
-        sender
+        queue
             .write(AuditBatch::new(id, b"persisted audit".to_vec())?)
             .await?;
-        assert!(!sender.replay().await);
-        assert_eq!(sender.spool.front().await?.map(|batch| batch.id), Some(id));
-        drop(sender);
+        assert!(!queue.replay().await);
+        assert_eq!(queue.spool.front().await?.map(|batch| batch.id), Some(id));
+        drop(queue);
 
-        let sender = Sender::new(
+        let queue = DeliveryQueue::new(
             RecoveringPublisher {
                 available: AtomicBool::new(true),
                 observed: Notify::new(),
@@ -423,8 +423,8 @@ mod tests {
             )
             .await?,
         );
-        assert!(sender.replay().await);
-        assert!(sender.spool.front().await?.is_none());
+        assert!(queue.replay().await);
+        assert!(queue.spool.front().await?.is_none());
         Ok(())
     }
 
@@ -432,7 +432,7 @@ mod tests {
     async fn test_retries_in_the_background_when_the_backend_recovers()
     -> Result<(), Box<dyn StdError>> {
         let directory = tempfile::tempdir()?;
-        let sender = Sender::new(
+        let queue = DeliveryQueue::new(
             RecoveringPublisher {
                 available: AtomicBool::new(false),
                 observed: Notify::new(),
@@ -448,20 +448,20 @@ mod tests {
         );
         let id = Uuid::from_u128(1);
         let scenario = async {
-            sender
+            queue
                 .write(AuditBatch::new(id, b"persisted audit".to_vec())?)
                 .await?;
-            sender.publisher.observed.notified().await;
-            assert_eq!(sender.spool.front().await?.map(|batch| batch.id), Some(id));
-            sender.publisher.available.store(true, Ordering::Relaxed);
-            sender.publisher.observed.notified().await;
-            while sender.spool.front().await?.is_some() {
+            queue.publisher.observed.notified().await;
+            assert_eq!(queue.spool.front().await?.map(|batch| batch.id), Some(id));
+            queue.publisher.available.store(true, Ordering::Relaxed);
+            queue.publisher.observed.notified().await;
+            while queue.spool.front().await?.is_some() {
                 sleep(Duration::from_millis(10)).await;
             }
             Ok(())
         };
         tokio::select! {
-            () = sender.replay_forever() => Err(io::Error::other("replay stopped").into()),
+            () = queue.replay_forever() => Err(io::Error::other("replay stopped").into()),
             result = timeout(REPLAY_INTERVAL * 3, scenario) => result?,
         }
     }

@@ -13,7 +13,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::ingest::batch::{Batch, BatchError, Source};
-use crate::ingest::delivery::{Publisher, SendError, Sender};
+use crate::ingest::delivery::{DeliveryQueue, Publisher, SendError};
 use pod::Finding;
 
 const BATCH_NAMESPACE: Uuid = Uuid::from_u128(0xc463_2164_a841_460d_90c2_fb13_9a44_1b0c);
@@ -79,7 +79,7 @@ impl<'a> Observation<'a> {
 
 pub(crate) async fn watch<P: Publisher>(
     node: &str,
-    sender: &Sender<P>,
+    queue: &DeliveryQueue<P>,
     ready: &Notify,
 ) -> Result<(), WatchError> {
     let client = Client::try_default().await?;
@@ -120,7 +120,7 @@ pub(crate) async fn watch<P: Publisher>(
                     let id = Uuid::new_v5(&BATCH_NAMESPACE, &payload);
                     match Batch::new(Source::PodSecurity, id, payload) {
                         Ok(batch) => {
-                            sender.write(batch).await?;
+                            queue.write(batch).await?;
                         }
                         Err(BatchError::PayloadTooLarge) => tracing::warn!(
                             pod_uid = uid,

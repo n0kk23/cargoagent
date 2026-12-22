@@ -13,7 +13,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::batch::{Batch, BatchError, MAX_PAYLOAD_BYTES, Source};
-use super::delivery::{Publisher, SendError, Sender};
+use super::delivery::{DeliveryQueue, Publisher, SendError};
 use super::spool::Spool;
 
 /// Maximum records per outgoing batch.
@@ -32,13 +32,13 @@ pub(crate) enum CollectError {
 
 pub(crate) async fn collect<P: Publisher>(
     path: &Path,
-    sender: &Sender<P>,
+    queue: &DeliveryQueue<P>,
     ready: &Notify,
     source: Source,
     batch_namespace: Uuid,
     select: fn(&[u8]) -> Option<Vec<u8>>,
 ) -> Result<(), CollectError> {
-    let resume = sender
+    let resume = queue
         .spool
         .export_checkpoint()
         .await
@@ -79,8 +79,8 @@ pub(crate) async fn collect<P: Publisher>(
                 if events == MAX_BATCH_EVENTS
                     || payload.len() + record.len() + 1 > MAX_PAYLOAD_BYTES
                 {
-                    sender.write(take_batch(&mut payload)).await?;
-                    save_position(&sender.spool, path, previous, &mut saved).await?;
+                    queue.write(take_batch(&mut payload)).await?;
+                    save_position(&queue.spool, path, previous, &mut saved).await?;
                     events = 0;
                 }
                 payload.extend_from_slice(&record);
@@ -90,10 +90,10 @@ pub(crate) async fn collect<P: Publisher>(
             ReadLine::Oversized => tracing::warn!("export line exceeds the ingest limit"),
             ReadLine::Pending => {
                 if events > 0 {
-                    sender.write(take_batch(&mut payload)).await?;
+                    queue.write(take_batch(&mut payload)).await?;
                     events = 0;
                 }
-                save_position(&sender.spool, path, export.complete, &mut saved).await?;
+                save_position(&queue.spool, path, export.complete, &mut saved).await?;
                 tokio::time::sleep(POLL_INTERVAL).await;
             }
         }
@@ -475,7 +475,7 @@ mod tests {
         }
     }
 
-    async fn open_sender(directory: &Path) -> io::Result<Sender<PublisherStub>> {
+    async fn open_queue(directory: &Path) -> io::Result<DeliveryQueue<PublisherStub>> {
         let spool = Spool::open(
             directory.to_owned(),
             "spool".into(),
@@ -484,7 +484,7 @@ mod tests {
             "test".into(),
         )
         .await?;
-        Ok(Sender::new(PublisherStub, spool))
+        Ok(DeliveryQueue::new(PublisherStub, spool))
     }
 
     fn select_all(line: &[u8]) -> Option<Vec<u8>> {
@@ -493,19 +493,19 @@ mod tests {
 
     async fn collect_until_checkpoint(
         path: &Path,
-        sender: &Sender<PublisherStub>,
+        queue: &DeliveryQueue<PublisherStub>,
     ) -> Result<Checkpoint, Box<dyn std::error::Error>> {
         let ready = Notify::new();
         let checkpoint = async {
             loop {
-                if let Some(checkpoint) = sender.spool.export_checkpoint().await? {
+                if let Some(checkpoint) = queue.spool.export_checkpoint().await? {
                     return Ok::<_, io::Error>(checkpoint);
                 }
                 tokio::task::yield_now().await;
             }
         };
         tokio::select! {
-            result = collect(path, sender, &ready, Source::Tetragon, Uuid::from_u128(1), select_all) => {
+            result = collect(path, queue, &ready, Source::Tetragon, Uuid::from_u128(1), select_all) => {
                 result?;
                 Err(io::Error::other("export collector stopped").into())
             }
@@ -632,25 +632,25 @@ mod tests {
         let queued = "queued\n".repeat(MAX_BATCH_EVENTS);
         fs::write(&path, format!("{queued}uncommitted\n")).await?;
 
-        let sender = open_sender(dir.path()).await?;
-        let checkpoint = collect_until_checkpoint(&path, &sender).await?;
+        let queue = open_queue(dir.path()).await?;
+        let checkpoint = collect_until_checkpoint(&path, &queue).await?;
         assert_eq!(checkpoint.position.offset, queued.len() as u64);
-        let batch = sender
+        let batch = queue
             .spool
             .front()
             .await?
             .ok_or_else(|| io::Error::other("expected queued export batch"))?;
         assert_eq!(batch.payload, queued.as_bytes());
-        drop(sender);
+        drop(queue);
 
         fs::rename(&path, &first_archive).await?;
         fs::write(&second_archive, b"later archive\n").await?;
-        let sender = open_sender(dir.path()).await?;
+        let queue = open_queue(dir.path()).await?;
         assert_eq!(
-            sender.spool.front().await?.map(|batch| batch.id),
+            queue.spool.front().await?.map(|batch| batch.id),
             Some(batch.id)
         );
-        let saved = sender
+        let saved = queue
             .spool
             .export_checkpoint()
             .await?

@@ -3,7 +3,7 @@ use thiserror::Error;
 use uuid::{Builder, Bytes, Uuid};
 
 use crate::ingest::batch::{Batch, BatchError, Source};
-use crate::ingest::delivery::{Publisher, SendError, Sender};
+use crate::ingest::delivery::{DeliveryQueue, Publisher, SendError};
 
 use super::change::Transition;
 
@@ -32,10 +32,10 @@ impl TryFrom<&Transition> for Batch {
 }
 
 pub(super) async fn publish<P: Publisher>(
-    sender: &Sender<P>,
+    queue: &DeliveryQueue<P>,
     change: &Transition,
 ) -> Result<(), SendError<PrepareError>> {
-    let id = match sender.write(change).await {
+    let id = match queue.write(change).await {
         Ok(id) => id,
         Err(SendError::Prepare(PrepareError::Batch(BatchError::PayloadTooLarge))) => {
             let id = batch_id(

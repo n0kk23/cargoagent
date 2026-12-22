@@ -23,7 +23,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         "#[allow(dead_code, reason = \"JetStream envelope used only by the backend\")]",
     );
     tonic_prost_build::configure()
-        .build_server(false)
+        .server_mod_attribute(
+            ".",
+            "#[cfg(test)]
+             #[expect(clippy::default_trait_access, clippy::too_many_lines,
+                      reason = \"tonic generates the test server and its routing\")]",
+        )
         .compile_with_config(config, &[proto_file.as_path()], &[include_dir])?;
 
     Ok(())

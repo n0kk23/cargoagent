@@ -11,7 +11,7 @@ use kube::{Api, Client};
 use thiserror::Error;
 use tokio::sync::Notify;
 
-use crate::ingest::delivery::{Publisher, SendError, Sender};
+use crate::ingest::delivery::{DeliveryQueue, Publisher, SendError};
 
 use super::delivery::{PrepareError, publish};
 use environment::Snapshot;
@@ -28,7 +28,7 @@ pub(crate) enum WatchError {
 
 pub(crate) async fn watch<P: Publisher>(
     namespaces: Vec<String>,
-    sender: &Sender<P>,
+    queue: &DeliveryQueue<P>,
     ready: &Notify,
 ) -> Result<(), WatchError> {
     let client = Client::try_default().await?;
@@ -40,7 +40,7 @@ pub(crate) async fn watch<P: Publisher>(
     };
     let watches = namespaces
         .iter()
-        .map(|namespace| watch_namespace(client.clone(), namespace, sender, synchronized));
+        .map(|namespace| watch_namespace(client.clone(), namespace, queue, synchronized));
     futures::future::try_join_all(watches).await?;
     Ok(())
 }
@@ -48,7 +48,7 @@ pub(crate) async fn watch<P: Publisher>(
 async fn watch_namespace<P: Publisher>(
     client: Client,
     namespace: &str,
-    sender: &Sender<P>,
+    queue: &DeliveryQueue<P>,
     on_first_sync: impl FnOnce(),
 ) -> Result<(), WatchError> {
     let api = Api::<Deployment>::namespaced(client, namespace);
@@ -73,7 +73,7 @@ async fn watch_namespace<P: Publisher>(
                         .get(uid)
                         .and_then(|previous| previous.compare(current, observed_at))
                     {
-                        publish(sender, &change).await?;
+                        publish(queue, &change).await?;
                     }
                 }
                 snapshots = std::mem::take(&mut listed);
@@ -88,7 +88,7 @@ async fn watch_namespace<P: Publisher>(
                         .get(&current.uid)
                         .and_then(|previous| previous.compare(&current, Timestamp::now()));
                     if let Some(change) = change {
-                        publish(sender, &change).await?;
+                        publish(queue, &change).await?;
                     }
                     snapshots.insert(current.uid.clone(), current);
                 }

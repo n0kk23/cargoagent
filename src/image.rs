@@ -12,7 +12,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::ingest::batch::{Batch, BatchError, Source};
-use crate::ingest::delivery::{Publisher, SendError, Sender};
+use crate::ingest::delivery::{DeliveryQueue, Publisher, SendError};
 
 const IMAGE_BATCH_NAMESPACE: Uuid = Uuid::from_u128(0xe915_a207_380b_4d18_b922_ac4c_b6ff_ad2c);
 
@@ -35,12 +35,12 @@ pub(crate) enum WatchError {
 pub(crate) async fn watch<P: Publisher>(
     node: &str,
     watch_kubelet: bool,
-    sender: &Sender<P>,
+    queue: &DeliveryQueue<P>,
     ready: &Notify,
 ) -> Result<(), WatchError> {
     let client = Client::try_default().await?;
     if !watch_kubelet {
-        return watch_pods(client, node, sender, ready).await;
+        return watch_pods(client, node, queue, ready).await;
     }
 
     let pods_ready = Notify::new();
@@ -51,8 +51,8 @@ pub(crate) async fn watch<P: Publisher>(
         Ok(())
     };
     tokio::try_join!(
-        watch_pods(client.clone(), node, sender, &pods_ready),
-        Box::pin(kubelet::watch(client, node, sender, &events_ready)),
+        watch_pods(client.clone(), node, queue, &pods_ready),
+        Box::pin(kubelet::watch(client, node, queue, &events_ready)),
         report_ready,
     )?;
     Ok(())
@@ -61,7 +61,7 @@ pub(crate) async fn watch<P: Publisher>(
 async fn watch_pods<P: Publisher>(
     client: Client,
     node: &str,
-    sender: &Sender<P>,
+    queue: &DeliveryQueue<P>,
     ready: &Notify,
 ) -> Result<(), WatchError> {
     let api = Api::<Pod>::all(client);
@@ -103,7 +103,7 @@ async fn watch_pods<P: Publisher>(
                     }
                     Err(error) => return Err(error.into()),
                 };
-                sender.write(batch).await?;
+                queue.write(batch).await?;
                 snapshots.insert(uid, id);
             }
             Ok(watcher::Event::Delete(pod)) => {

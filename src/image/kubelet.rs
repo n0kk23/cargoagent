@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use super::WatchError;
 use crate::ingest::batch::{Batch, BatchError, Source};
-use crate::ingest::delivery::{Publisher, Sender};
+use crate::ingest::delivery::{DeliveryQueue, Publisher};
 
 const EVENT_BATCH_NAMESPACE: Uuid = Uuid::from_u128(0xf5ce_16cd_b27e_4d70_9dbe_dcea_4970_17c7);
 
@@ -20,7 +20,7 @@ struct Observation {
 pub(super) async fn watch<P: Publisher>(
     client: Client,
     node: &str,
-    sender: &Sender<P>,
+    queue: &DeliveryQueue<P>,
     ready: &Notify,
 ) -> Result<(), WatchError> {
     let api = Api::<Event>::all(client);
@@ -48,7 +48,7 @@ pub(super) async fn watch<P: Publisher>(
                     }
                     Err(error) => return Err(error.into()),
                 };
-                sender.write(batch).await?;
+                queue.write(batch).await?;
             }
             Ok(watcher::Event::InitDone) => {
                 if let Some(ready) = ready.take() {

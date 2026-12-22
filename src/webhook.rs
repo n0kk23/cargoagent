@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 use crate::ingest::audit::AuditBatch;
 use crate::ingest::batch::MAX_PAYLOAD_BYTES;
-use crate::ingest::delivery::{Publisher, Sender};
+use crate::ingest::delivery::{DeliveryQueue, Publisher};
 use crate::secret::Secret;
 
 const AUDIT_PATH: &str = "/v1/ingest/kubernetes-audit";
@@ -111,7 +111,7 @@ fn tls_config(config: &WebhookConfig) -> Result<RustlsConfig, WebhookError> {
 
 pub(crate) async fn serve(
     config: &WebhookConfig,
-    sender: Arc<Sender<impl Publisher + Send + Sync + 'static>>,
+    queue: Arc<DeliveryQueue<impl Publisher + Send + Sync + 'static>>,
     ready: &Notify,
 ) -> Result<(), WebhookError> {
     let tls = tls_config(config)?;
@@ -120,7 +120,7 @@ pub(crate) async fn serve(
     let handle = Handle::new();
     let server = from_tcp_rustls(listener, tls)?
         .handle(handle.clone())
-        .serve(router(sender).into_make_service());
+        .serve(router(queue).into_make_service());
     tracing::info!(
         address = %address,
         path = AUDIT_PATH,
@@ -138,14 +138,17 @@ pub(crate) async fn serve(
     Ok(())
 }
 
-fn router<P: Publisher + Send + Sync + 'static>(sender: Arc<Sender<P>>) -> Router {
+fn router<P: Publisher + Send + Sync + 'static>(queue: Arc<DeliveryQueue<P>>) -> Router {
     Router::new()
         .route(AUDIT_PATH, post(accept::<P>))
         .layer(DefaultBodyLimit::max(MAX_PAYLOAD_BYTES))
-        .with_state(sender)
+        .with_state(queue)
 }
 
-async fn accept<P: Publisher>(State(sender): State<Arc<Sender<P>>>, body: Bytes) -> StatusCode {
+async fn accept<P: Publisher>(
+    State(queue): State<Arc<DeliveryQueue<P>>>,
+    body: Bytes,
+) -> StatusCode {
     let Ok(events) = serde_json::from_slice::<EventList<'_>>(&body) else {
         return StatusCode::BAD_REQUEST;
     };
@@ -158,7 +161,7 @@ async fn accept<P: Publisher>(State(sender): State<Arc<Sender<P>>>, body: Bytes)
         return StatusCode::BAD_REQUEST;
     };
 
-    match timeout(QUEUE_TIMEOUT, sender.write(batch)).await {
+    match timeout(QUEUE_TIMEOUT, queue.write(batch)).await {
         Ok(Ok(id)) => {
             tracing::debug!(batch_id = %id, "Audit webhook batch queued");
             StatusCode::NO_CONTENT
@@ -293,7 +296,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let batches = ReceivedBatches::default();
         let directory = tempfile::tempdir()?;
-        let unavailable = Arc::new(Sender::new(
+        let unavailable = Arc::new(DeliveryQueue::new(
             PublisherStub {
                 batches: batches.clone(),
                 fail: true,
@@ -316,7 +319,7 @@ mod tests {
         assert!(!unavailable.replay().await);
         drop(unavailable);
 
-        let restarted = Arc::new(Sender::new(
+        let restarted = Arc::new(DeliveryQueue::new(
             PublisherStub {
                 batches: batches.clone(),
                 fail: false,
@@ -348,7 +351,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let batches = ReceivedBatches::default();
         let directory = tempfile::tempdir()?;
-        let sender = Arc::new(Sender::new(
+        let queue = Arc::new(DeliveryQueue::new(
             PublisherStub {
                 batches: batches.clone(),
                 fail: false,
@@ -362,7 +365,7 @@ mod tests {
             )
             .await?,
         ));
-        let app = router(Arc::clone(&sender));
+        let app = router(Arc::clone(&queue));
 
         assert_eq!(
             post_body(app.clone(), b"{".to_vec()).await?,
@@ -379,7 +382,7 @@ mod tests {
             post_body(app, vec![b' '; MAX_PAYLOAD_BYTES + 1]).await?,
             StatusCode::PAYLOAD_TOO_LARGE,
         );
-        assert!(sender.replay().await);
+        assert!(queue.replay().await);
         assert!(
             batches
                 .lock()
@@ -394,7 +397,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let batches = ReceivedBatches::default();
         let directory = tempfile::tempdir()?;
-        let sender = Arc::new(Sender::new(
+        let queue = Arc::new(DeliveryQueue::new(
             PublisherStub {
                 batches: batches.clone(),
                 fail: false,
@@ -410,12 +413,12 @@ mod tests {
         ));
         let body = serde_json::to_vec(&audit_event_list(3))?;
         let id = Uuid::new_v5(&WEBHOOK_BATCH_NAMESPACE, &body);
-        sender
+        queue
             .write(AuditBatch::new(id, b"conflicting payload".to_vec())?)
             .await?;
 
         assert_eq!(
-            post_body(router(sender), body).await?,
+            post_body(router(queue), body).await?,
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert!(

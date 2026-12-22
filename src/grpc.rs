@@ -1,12 +1,15 @@
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use thiserror::Error;
+use tokio::sync::{Mutex, mpsc};
 use tokio::time::{error::Elapsed, timeout};
+use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use tonic::transport::{self, Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
-use tonic::{Code, Status};
+use tonic::{Code, Status, Streaming};
 use uuid::Uuid;
 use x509_parser::extensions::GeneralName;
 use x509_parser::pem::parse_x509_pem;
@@ -27,6 +30,8 @@ mod proto {
 use proto::ingest_client::IngestClient;
 
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
+// One outstanding batch. Read and validate its receipt before sending the next.
+const REQUEST_BUFFER_BATCHES: usize = 1;
 const AGENT_URI_PREFIX: &str = "urn:cargowatch:agent:";
 
 #[derive(Debug, Error)]
@@ -51,10 +56,14 @@ pub(crate) enum GrpcError {
     Timeout(#[from] Elapsed),
     #[error("gRPC stream closed before returning a receipt")]
     MissingReceipt,
+    #[error("gRPC stream closed before accepting a batch")]
+    ClosedRequestStream,
     #[error("gRPC receipt contains an invalid batch ID")]
     InvalidReceiptId(#[from] uuid::Error),
     #[error("gRPC receipt batch ID is not a canonical UUID")]
     NonCanonicalReceiptId,
+    #[error("gRPC receipt batch ID does not match")]
+    ReceiptMismatch,
 }
 
 impl From<Status> for GrpcError {
@@ -98,6 +107,25 @@ fn agent_identity(certificate: &[u8]) -> Result<Uuid, GrpcError> {
 pub(crate) struct GrpcPublisher {
     pub(crate) agent_id: Uuid,
     channel: Channel,
+    stream: Arc<Mutex<Option<BatchStream>>>,
+}
+
+struct BatchStream {
+    requests: mpsc::Sender<proto::Batch>,
+    receipts: Streaming<proto::Receipt>,
+}
+
+impl BatchStream {
+    async fn open(channel: Channel, first: proto::Batch) -> Result<Self, GrpcError> {
+        let (requests, pending) = mpsc::channel(REQUEST_BUFFER_BATCHES);
+        // Supply the first batch while tonic awaits the response headers.
+        let batches = tokio_stream::once(first).chain(ReceiverStream::new(pending));
+        let receipts = IngestClient::new(channel)
+            .stream(batches)
+            .await?
+            .into_inner();
+        Ok(Self { requests, receipts })
+    }
 }
 
 impl GrpcPublisher {
@@ -128,6 +156,7 @@ impl GrpcPublisher {
                 .connect_timeout(connect_timeout)
                 .tls_config(tls)?
                 .connect_lazy(),
+            stream: Arc::default(),
         })
     }
 
@@ -163,20 +192,6 @@ impl GrpcPublisher {
             retry_delay = (retry_delay * 2).min(MAX_REPLAY_INTERVAL);
         }
     }
-
-    async fn publish_once(&self, batch: proto::Batch) -> Result<proto::Receipt, GrpcError> {
-        timeout(ATTEMPT_TIMEOUT, async {
-            let mut client = IngestClient::new(self.channel.clone());
-            client
-                .stream(tokio_stream::once(batch))
-                .await?
-                .into_inner()
-                .message()
-                .await?
-                .ok_or(GrpcError::MissingReceipt)
-        })
-        .await?
-    }
 }
 
 impl Publisher for GrpcPublisher {
@@ -188,20 +203,44 @@ impl Publisher for GrpcPublisher {
             id,
             payload,
         } = batch;
-        let receipt = self
-            .publish_once(proto::Batch {
-                id: id.to_string(),
-                source: proto::Source::from(source).into(),
-                payload: payload.into(),
-            })
-            .await?;
-
-        let batch_id = Uuid::parse_str(&receipt.id)?;
-        if batch_id.to_string() != receipt.id {
-            return Err(GrpcError::NonCanonicalReceiptId);
-        }
+        let batch = proto::Batch {
+            id: id.to_string(),
+            source: proto::Source::from(source).into(),
+            payload: payload.into(),
+        };
+        let mut shared = self.stream.lock().await;
+        // A timeout or cancellation can leave a receipt unread. Reuse the
+        // stream only after validating the receipt for the current batch.
+        let active = shared.take();
+        let (stream, receipt) = timeout(ATTEMPT_TIMEOUT, async {
+            let mut stream = if let Some(stream) = active {
+                stream
+                    .requests
+                    .send(batch)
+                    .await
+                    .map_err(|_| GrpcError::ClosedRequestStream)?;
+                stream
+            } else {
+                BatchStream::open(self.channel.clone(), batch).await?
+            };
+            let receipt = stream
+                .receipts
+                .message()
+                .await?
+                .ok_or(GrpcError::MissingReceipt)?;
+            let batch_id = Uuid::parse_str(&receipt.id)?;
+            if batch_id.to_string() != receipt.id {
+                return Err(GrpcError::NonCanonicalReceiptId);
+            }
+            if batch_id != id {
+                return Err(GrpcError::ReceiptMismatch);
+            }
+            Ok::<_, GrpcError>((stream, receipt))
+        })
+        .await??;
+        *shared = Some(stream);
         Ok(Receipt {
-            batch_id,
+            batch_id: id,
             duplicate: receipt.duplicate,
         })
     }
@@ -222,7 +261,55 @@ impl From<Source> for proto::Source {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::net::TcpListener;
+    use tokio_stream::{Stream, wrappers::TcpListenerStream};
+    use tonic::transport::Server;
+    use tonic::{Request, Response};
+
+    use proto::ingest_server::{Ingest, IngestServer};
+
     use super::*;
+
+    const FIRST_BATCH: Uuid = Uuid::from_u128(1);
+    const RETRIED_BATCH: Uuid = Uuid::from_u128(2);
+    const LAST_BATCH: Uuid = Uuid::from_u128(3);
+
+    #[derive(Default)]
+    struct TestIngest {
+        streams: Arc<AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl Ingest for TestIngest {
+        type StreamStream = Pin<Box<dyn Stream<Item = Result<proto::Receipt, Status>> + Send>>;
+
+        async fn ready(&self, _: Request<proto::ReadyRequest>) -> Result<Response<()>, Status> {
+            Ok(Response::new(()))
+        }
+
+        async fn stream(
+            &self,
+            request: Request<Streaming<proto::Batch>>,
+        ) -> Result<Response<Self::StreamStream>, Status> {
+            let initial_stream = self.streams.fetch_add(1, Ordering::Relaxed) == 0;
+            let receipts = request.into_inner().map(move |batch| {
+                let batch = batch?;
+                let retry = batch.id == RETRIED_BATCH.to_string();
+                Ok(proto::Receipt {
+                    id: if initial_stream && retry {
+                        FIRST_BATCH.to_string()
+                    } else {
+                        batch.id
+                    },
+                    duplicate: retry && !initial_stream,
+                })
+            });
+            Ok(Response::new(Box::pin(receipts)))
+        }
+    }
 
     #[test]
     fn test_rejects_an_invalid_agent_certificate() {
@@ -230,5 +317,42 @@ mod tests {
             agent_identity(b"invalid"),
             Err(GrpcError::InvalidAgentIdentity)
         ));
+    }
+
+    #[tokio::test]
+    async fn test_reuses_stream_and_reopens_after_mismatched_receipt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = Endpoint::from_shared(format!("http://{}", listener.local_addr()?))?;
+        let ingest = TestIngest::default();
+        let streams = Arc::clone(&ingest.streams);
+        let server = tokio::spawn(
+            Server::builder()
+                .add_service(IngestServer::new(ingest))
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+        let publisher = GrpcPublisher {
+            agent_id: Uuid::nil(),
+            channel: endpoint.connect_lazy(),
+            stream: Arc::default(),
+        };
+        let batch = |id| Batch::new(Source::KubernetesAudit, id, b"fixture".to_vec());
+
+        let first = publisher.publish(batch(FIRST_BATCH)?).await?;
+        assert_eq!(first.batch_id, FIRST_BATCH);
+        assert!(matches!(
+            publisher.publish(batch(RETRIED_BATCH)?).await,
+            Err(GrpcError::ReceiptMismatch)
+        ));
+        assert_eq!(streams.load(Ordering::Relaxed), 1);
+
+        let retried = publisher.publish(batch(RETRIED_BATCH)?).await?;
+        assert_eq!(retried.batch_id, RETRIED_BATCH);
+        assert!(retried.duplicate);
+        let last = publisher.publish(batch(LAST_BATCH)?).await?;
+        assert_eq!(last.batch_id, LAST_BATCH);
+        assert_eq!(streams.load(Ordering::Relaxed), 2);
+        server.abort();
+        Ok(())
     }
 }

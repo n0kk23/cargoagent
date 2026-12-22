@@ -21,7 +21,7 @@ use tokio::sync::Notify;
 
 use cli::{Args, Input, InputError};
 use grpc::{GrpcError, GrpcPublisher};
-use ingest::delivery::{DeliveryError, Sender};
+use ingest::delivery::{DeliveryError, DeliveryQueue};
 use ingest::spool::Spool;
 
 #[derive(Debug, Error)]
@@ -86,10 +86,10 @@ async fn run(mut args: Args) -> Result<(), RunError> {
     .await
     .map_err(RunError::Spool)?;
     let source = input.collector_source();
-    let sender = Arc::new(Sender::new(publisher.clone(), spool));
+    let queue = Arc::new(DeliveryQueue::new(publisher.clone(), spool));
     if let Input::File(batch) = input {
         let timeout = Duration::from_secs(args.import_timeout_seconds);
-        let receipt = tokio::time::timeout(timeout, sender.import(batch.into()))
+        let receipt = tokio::time::timeout(timeout, queue.import(batch.into()))
             .await??
             .ok_or(RunError::MissingBatch)?;
         tracing::info!(batch_id = %receipt.batch_id, duplicate = receipt.duplicate, "Audit batch accepted");
@@ -110,28 +110,28 @@ async fn run(mut args: Args) -> Result<(), RunError> {
                 .await;
         })
     });
-    let replay_sender = Arc::clone(&sender);
-    let replay = tokio::spawn(async move { replay_sender.replay_forever().await });
+    let replay_queue = Arc::clone(&queue);
+    let replay = tokio::spawn(async move { replay_queue.replay_forever().await });
     let result = match input {
         Input::File(_) => Ok(()),
-        Input::Webhook(config) => webhook::serve(&config, sender, &ready)
+        Input::Webhook(config) => webhook::serve(&config, queue, &ready)
             .await
             .map_err(RunError::from),
-        Input::WatchDeployments(namespaces) => deployment::watch(namespaces, &sender, &ready)
+        Input::WatchDeployments(namespaces) => deployment::watch(namespaces, &queue, &ready)
             .await
             .map_err(RunError::from),
-        Input::Hubble(path) => hubble::collect(&path, &sender, &ready)
+        Input::Hubble(path) => hubble::collect(&path, &queue, &ready)
             .await
             .map_err(RunError::from),
         Input::WatchPodImages(node) => {
-            image::watch(&node, args.watch_kubelet_image_events, &sender, &ready)
+            image::watch(&node, args.watch_kubelet_image_events, &queue, &ready)
                 .await
                 .map_err(RunError::from)
         }
-        Input::WatchPodSecurity(node) => pod_security::watch(&node, &sender, &ready)
+        Input::WatchPodSecurity(node) => pod_security::watch(&node, &queue, &ready)
             .await
             .map_err(RunError::from),
-        Input::Tetragon(path) => tetragon::collect(&path, &sender, &ready)
+        Input::Tetragon(path) => tetragon::collect(&path, &queue, &ready)
             .await
             .map_err(RunError::from),
     };

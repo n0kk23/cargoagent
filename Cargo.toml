@@ -22,7 +22,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 sha1_smol = "1"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = "0.1"
 tonic = { version = "0.14", default-features = false, features = ["channel", "codegen", "tls-ring"] }
 tonic-prost = "0.14"
@@ -36,6 +36,8 @@ rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
 fastrand = "2"
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = { version = "0.14", default-features = false, features = ["router", "server"] }
 tower = { version = "0.5", features = ["util"] }
 
 [build-dependencies]
