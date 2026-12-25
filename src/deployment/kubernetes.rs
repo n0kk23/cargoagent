@@ -93,9 +93,11 @@ async fn watch_namespace<P: Publisher>(
                     snapshots.insert(current.uid.clone(), current);
                 }
             }
+            // InitDone promotes listed into snapshots, so a deleted Deployment must leave both.
             Ok(watcher::Event::Delete(deployment)) => {
                 if let Some(uid) = deployment.metadata.uid {
                     snapshots.remove(&uid);
+                    listed.remove(&uid);
                 }
             }
             Err(_) => {
