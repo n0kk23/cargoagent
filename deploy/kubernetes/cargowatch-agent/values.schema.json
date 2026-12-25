@@ -16,9 +16,13 @@
         }
       }
     },
-    "spoolMaxBytes": {
+    "reportIntervalSeconds": {
       "type": ["integer", "null"],
       "minimum": 1
+    },
+    "spoolMaxBytes": {
+      "type": ["integer", "null"],
+      "minimum": 900006
     }
   }
 }

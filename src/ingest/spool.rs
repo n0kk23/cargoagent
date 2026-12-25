@@ -20,7 +20,7 @@ const FORMAT_VERSION: u8 = 1;
 // One byte each for the format version and source, followed by a four-byte CRC32C.
 const HEADER_BYTES: usize = 6;
 // Maximum on-disk size of one batch, including its header.
-const MAX_FILE_BYTES: u64 = (MAX_PAYLOAD_BYTES + HEADER_BYTES) as u64;
+pub(crate) const MAX_FILE_BYTES: u64 = (MAX_PAYLOAD_BYTES + HEADER_BYTES) as u64;
 // Pending batch files allowed per input mode, independent of their byte size.
 pub(crate) const DEFAULT_MAX_FILES: usize = 16_384;
 // Diagnostic sample in files per input mode, bounded even if corruption recurs.
@@ -606,6 +606,24 @@ mod tests {
         assert_eq!(queue.front()?.map(|batch| batch.id), Some(second));
         queue.acknowledge(second)?;
         assert!(queue.front()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_rejects_a_queue_limit_smaller_than_one_maximum_batch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("spool");
+        assert!(matches!(
+            Queue::open(
+                path.clone(),
+                MAX_FILE_BYTES - 1,
+                DEFAULT_MAX_FILES,
+                DESTINATION_URL
+            ),
+            Err(error) if error.kind() == ErrorKind::InvalidInput
+        ));
+        Queue::open(path, MAX_FILE_BYTES, DEFAULT_MAX_FILES, DESTINATION_URL)?;
         Ok(())
     }
 

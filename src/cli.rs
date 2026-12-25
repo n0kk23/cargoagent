@@ -15,6 +15,7 @@ use crate::ingest::spool::DEFAULT_MAX_FILES;
 use crate::webhook::WebhookConfig;
 
 const DEFAULT_REPORT_INTERVAL_SECONDS: i32 = 300;
+const MIN_REPORT_INTERVAL_SECONDS: i64 = 1;
 const DEFAULT_IMPORT_TIMEOUT_SECONDS: u64 = 25;
 const DEFAULT_CONNECT_TIMEOUT_SECONDS: u64 = 5;
 
@@ -63,7 +64,7 @@ pub(crate) struct Args {
     pub(crate) spool_max_files: usize,
 
     /// Seconds between collector readiness reports
-    #[arg(long, env = "CARGOWATCH_AGENT_REPORT_INTERVAL_SECONDS", default_value_t = DEFAULT_REPORT_INTERVAL_SECONDS, value_parser = clap::value_parser!(i32).range(1..))]
+    #[arg(long, env = "CARGOWATCH_AGENT_REPORT_INTERVAL_SECONDS", default_value_t = DEFAULT_REPORT_INTERVAL_SECONDS, value_parser = clap::value_parser!(i32).range(MIN_REPORT_INTERVAL_SECONDS..))]
     pub(crate) report_interval_seconds: i32,
 
     /// Time budget in seconds for a one-shot Audit import, including replay.
@@ -245,4 +246,26 @@ fn parse_node(input: &str) -> Result<String, &'static str> {
         return Err("expected a Kubernetes node name");
     }
     Ok(input.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ingest::spool::MAX_FILE_BYTES;
+
+    #[test]
+    fn test_helm_schema_minimums_match_agent_limits() -> Result<(), serde_json::Error> {
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../deploy/kubernetes/cargowatch-agent/values.schema.json"
+        ))?;
+        assert_eq!(
+            schema["properties"]["spoolMaxBytes"]["minimum"],
+            serde_json::json!(MAX_FILE_BYTES)
+        );
+        assert_eq!(
+            schema["properties"]["reportIntervalSeconds"]["minimum"],
+            serde_json::json!(MIN_REPORT_INTERVAL_SECONDS)
+        );
+        Ok(())
+    }
 }
