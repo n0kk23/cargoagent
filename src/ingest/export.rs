@@ -398,17 +398,25 @@ impl Export {
                     }
                     file.reader.seek(SeekFrom::Start(0)).await?;
                     file.offset = 0;
-                } else {
-                    let previous = file.reader.get_ref().metadata().await?;
-                    if previous.len() > file.offset {
-                        continue;
-                    }
-                    let Some(next) = file.successor(path, metadata.as_ref(), &previous).await?
-                    else {
-                        return Ok(ReadLine::Pending);
-                    };
-                    self.file = Some(next);
+                    // Truncation keeps the file identity. Let the collector checkpoint the
+                    // rewind before reading any lines from the rewritten file.
+                    self.complete = Some(Position {
+                        identity: file.identity,
+                        offset: 0,
+                    });
+                    line.clear();
+                    self.oversized = false;
+                    tracing::warn!(path = %path.display(), "Export file truncated; restarting at the beginning");
+                    return Ok(ReadLine::Pending);
                 }
+                let previous = file.reader.get_ref().metadata().await?;
+                if previous.len() > file.offset {
+                    continue;
+                }
+                let Some(next) = file.successor(path, metadata.as_ref(), &previous).await? else {
+                    return Ok(ReadLine::Pending);
+                };
+                self.file = Some(next);
                 line.clear();
                 self.oversized = false;
                 continue;
@@ -732,6 +740,53 @@ mod tests {
             ));
             assert_eq!(line, expected);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_checkpoints_truncation_before_new_lines_and_resumes_at_start()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events.log");
+        fs::write(&path, b"old\n").await?;
+        let queue = open_queue(dir.path()).await?;
+        let mut export = Export::default();
+        let mut line = Vec::new();
+        assert!(matches!(
+            export.read_line(&path, &mut line).await?,
+            ReadLine::Complete
+        ));
+        line.clear();
+        let mut saved = None;
+        save_position(&queue.spool, &path, export.complete, &mut saved).await?;
+
+        fs::write(&path, b"n").await?;
+        assert!(matches!(
+            export.read_line(&path, &mut line).await?,
+            ReadLine::Pending
+        ));
+        save_position(&queue.spool, &path, export.complete, &mut saved).await?;
+        let checkpoint = queue
+            .spool
+            .export_checkpoint()
+            .await?
+            .ok_or_else(|| io::Error::other("expected a checkpoint after truncation"))?;
+        assert_eq!(checkpoint.position.offset, 0);
+
+        drop(export);
+        let mut writer = fs::OpenOptions::new().append(true).open(&path).await?;
+        writer.write_all(b"ew\nlater\n").await?;
+        writer.flush().await?;
+        let mut export = Export {
+            resume: Some(checkpoint.position),
+            ..Export::default()
+        };
+        line.clear();
+        assert!(matches!(
+            export.read_line(&path, &mut line).await?,
+            ReadLine::Complete
+        ));
+        assert_eq!(line, b"new");
         Ok(())
     }
 
