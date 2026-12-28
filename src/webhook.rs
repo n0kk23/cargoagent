@@ -11,6 +11,7 @@ use axum::http::StatusCode;
 use axum::routing::post;
 use axum_server::Handle;
 use axum_server::tls_rustls::{RustlsConfig, from_tcp_rustls};
+use garde::Validate;
 use rustls::pki_types::pem::{Error as PemError, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{VerifierBuilderError, WebPkiClientVerifier};
@@ -35,14 +36,24 @@ const AUDIT_PATH: &str = "/v1/ingest/kubernetes-audit";
 // Leave time to respond before kube-apiserver's 30-second request timeout.
 const QUEUE_TIMEOUT: Duration = Duration::from_secs(25);
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Validate)]
+#[garde(allow_unvalidated)]
 struct EventList<'a> {
     #[serde(rename = "apiVersion")]
     _api_version: AuditVersion,
     #[serde(rename = "kind")]
     _kind: AuditKind,
     #[serde(borrow)]
+    #[garde(length(min = 1), custom(|items, &()| audit_items_are_objects(items)))]
     items: Vec<&'a RawValue>,
+}
+
+fn audit_items_are_objects(items: &[&RawValue]) -> garde::Result {
+    // Stop at the first invalid item to keep the validation report bounded.
+    if items.iter().all(|item| item.get().starts_with('{')) {
+        return Ok(());
+    }
+    Err(garde::Error::new("must contain only JSON objects"))
 }
 
 #[derive(Deserialize)]
@@ -153,7 +164,7 @@ async fn accept<P: Publisher>(
     let Ok(events) = serde_json::from_slice::<EventList<'_>>(&body) else {
         return StatusCode::BAD_REQUEST;
     };
-    if events.items.is_empty() || events.items.iter().any(|item| !item.get().starts_with('{')) {
+    if events.validate().is_err() {
         return StatusCode::BAD_REQUEST;
     }
     // A retried webhook with the same bytes must keep its ID across agent restarts.
@@ -367,6 +378,14 @@ mod tests {
             post_body(app.clone(), other_kind).await?,
             StatusCode::BAD_REQUEST
         );
+        for items in [serde_json::json!([]), serde_json::json!([{}, null])] {
+            let mut body = serde_json::to_value(audit_event_list(2))?;
+            body["items"] = items;
+            assert_eq!(
+                post_body(app.clone(), serde_json::to_vec(&body)?).await?,
+                StatusCode::BAD_REQUEST
+            );
+        }
         assert_eq!(
             post_body(app, vec![b' '; MAX_PAYLOAD_BYTES + 1]).await?,
             StatusCode::PAYLOAD_TOO_LARGE,

@@ -1,3 +1,4 @@
+use garde::Validate;
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize)]
@@ -23,8 +24,10 @@ struct ProcessExit {
     signal: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, Validate)]
+#[garde(allow_unvalidated)]
 struct Process {
+    #[garde(required, dive)]
     pod: Option<Pod>,
     pid: Option<u32>,
     uid: Option<u32>,
@@ -38,9 +41,12 @@ struct Process {
     start_time: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, Validate)]
+#[garde(allow_unvalidated)]
 struct Pod {
+    #[garde(length(min = 1))]
     namespace: String,
+    #[garde(length(min = 1))]
     name: String,
     uid: Option<String>,
     container: Option<Container>,
@@ -68,10 +74,7 @@ pub(super) fn select(line: &[u8]) -> Option<Vec<u8>> {
     } else {
         &record.process_exit.as_ref()?.process
     };
-    let pod = process.pod.as_ref()?;
-    if pod.namespace.is_empty() || pod.name.is_empty() {
-        return None;
-    }
+    process.validate().ok()?;
 
     serde_json::to_vec(&record)
         .inspect_err(|_| tracing::warn!("Could not serialize the Tetragon event"))
@@ -165,7 +168,8 @@ mod tests {
     }
 
     #[test]
-    fn test_filters_unrelated_and_host_events() -> Result<(), Box<dyn std::error::Error>> {
+    fn test_filters_unrelated_events_and_processes_without_pod_identity()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut rng = fastrand::Rng::with_seed(2);
         let mut host = event(&mut rng);
         let exec = host.process_exec.as_mut().ok_or("expected exec event")?;
@@ -177,6 +181,11 @@ mod tests {
 
         assert!(select(&serde_json::to_vec(&unrelated)?).is_none());
         assert!(select(&serde_json::to_vec(&host)?).is_none());
+        for field in ["namespace", "name"] {
+            let mut incomplete = serde_json::to_value(event(&mut rng))?;
+            incomplete["process_exec"]["process"]["pod"][field] = json!("");
+            assert!(select(&serde_json::to_vec(&incomplete)?).is_none());
+        }
         Ok(())
     }
 }

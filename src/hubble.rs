@@ -1,10 +1,11 @@
 use std::net::IpAddr;
 use std::path::Path;
 
+use garde::Validate;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
-use uuid::Uuid;
+use uuid::{NonNilUuid, Uuid};
 
 use crate::ingest::batch::Source;
 use crate::ingest::delivery::{DeliveryQueue, Publisher};
@@ -25,11 +26,13 @@ struct Export {
     flow: Option<Flow>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Validate)]
+#[garde(allow_unvalidated)]
 struct Flow {
     uuid: String,
     time: Option<Timestamp>,
     #[serde(default, alias = "nodeName")]
+    #[garde(length(min = 1))]
     node_name: String,
     #[serde(default)]
     verdict: Verdict,
@@ -164,11 +167,9 @@ fn select(line: &[u8]) -> Option<Vec<u8>> {
         .inspect_err(|_| tracing::warn!("invalid Hubble export record"))
         .ok()?
         .flow?;
-    let id = Uuid::parse_str(&flow.uuid).ok()?;
-    if id.is_nil() || flow.node_name.is_empty() {
-        return None;
-    }
+    flow.validate().ok()?;
 
+    let id = NonNilUuid::try_from(Uuid::parse_str(&flow.uuid).ok()?).ok()?;
     let addresses = flow.ip?;
     let (protocol, ports) = flow.l4.unwrap_or_default().transport();
     let observation = Observation {
@@ -257,6 +258,17 @@ mod tests {
             .ok_or("missing flow object")?
             .remove("uuid");
         assert!(select(&serde_json::to_vec(&missing_uuid)?).is_none());
+
+        for (field, value) in [
+            ("node_name", json!("")),
+            ("uuid", json!(Uuid::nil())),
+            ("uuid", json!("invalid")),
+            ("time", Value::Null),
+        ] {
+            let mut invalid = record.clone();
+            invalid["flow"][field] = value;
+            assert!(select(&serde_json::to_vec(&invalid)?).is_none(), "{field}");
+        }
 
         record["flow"]["IP"] = Value::Null;
         assert!(select(&serde_json::to_vec(&record)?).is_none());
