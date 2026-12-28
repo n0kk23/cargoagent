@@ -28,6 +28,11 @@ pub(crate) trait Publisher {
     type Error: StdError + 'static;
 
     fn publish(&self, batch: Batch) -> impl Future<Output = Result<Receipt, Self::Error>> + Send;
+
+    // True only when the receiver explicitly rejected this batch before accepting it.
+    fn is_permanent_rejection(_: &Self::Error) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Error)]
@@ -46,10 +51,21 @@ pub(crate) enum DeliveryError<P: StdError + 'static> {
         #[source]
         error: P,
     },
+    #[error("queued batch {batch_id} was quarantined: {error}")]
+    Rejected {
+        batch_id: Uuid,
+        #[source]
+        error: P,
+    },
     #[error("receipt batch ID does not match")]
     ReceiptMismatch,
     #[error("could not access the disk queue: {0}")]
     Spool(#[from] io::Error),
+}
+
+enum Delivery<P> {
+    Accepted(Receipt),
+    Quarantined { batch_id: Uuid, error: P },
 }
 
 pub(crate) struct DeliveryQueue<P> {
@@ -148,9 +164,13 @@ impl<P: Publisher> DeliveryQueue<P> {
     }
 
     pub(crate) async fn flush(&self, id: Uuid) -> Result<Option<Receipt>, DeliveryError<P::Error>> {
-        while let Some(receipt) = self.deliver_next().await? {
-            if receipt.batch_id == id {
-                return Ok(Some(receipt));
+        while let Some(delivery) = self.deliver_next().await? {
+            match delivery {
+                Delivery::Accepted(receipt) if receipt.batch_id == id => return Ok(Some(receipt)),
+                Delivery::Quarantined { batch_id, error } if batch_id == id => {
+                    return Err(DeliveryError::Rejected { batch_id, error });
+                }
+                _ => {}
             }
         }
         Ok(None)
@@ -181,25 +201,33 @@ impl<P: Publisher> DeliveryQueue<P> {
         }
     }
 
-    async fn deliver_next(&self) -> Result<Option<Receipt>, DeliveryError<P::Error>> {
+    async fn deliver_next(&self) -> Result<Option<Delivery<P::Error>>, DeliveryError<P::Error>> {
         let Some(batch) = self.spool.front().await? else {
             return Ok(None);
         };
         let id = batch.id;
-        let receipt =
-            self.publisher
-                .publish(batch)
-                .await
-                .map_err(|error| DeliveryError::Publish {
+        let receipt = match self.publisher.publish(batch).await {
+            Ok(receipt) => receipt,
+            Err(error) if P::is_permanent_rejection(&error) => {
+                self.spool.quarantine(id, error.to_string()).await?;
+                return Ok(Some(Delivery::Quarantined {
                     batch_id: id,
                     error,
-                })?;
+                }));
+            }
+            Err(error) => {
+                return Err(DeliveryError::Publish {
+                    batch_id: id,
+                    error,
+                });
+            }
+        };
         if receipt.batch_id != id {
             return Err(DeliveryError::ReceiptMismatch);
         }
         self.spool.acknowledge(id).await?;
         tracing::debug!(batch_id = %id, duplicate = receipt.duplicate, "Queued batch accepted");
-        Ok(Some(receipt))
+        Ok(Some(Delivery::Accepted(receipt)))
     }
 
     #[cfg(test)]

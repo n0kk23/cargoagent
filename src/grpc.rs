@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use prost::Message;
 use thiserror::Error;
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::{error::Elapsed, timeout};
@@ -33,6 +34,7 @@ const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
 // One outstanding batch. Read and validate its receipt before sending the next.
 const REQUEST_BUFFER_BATCHES: usize = 1;
 const AGENT_URI_PREFIX: &str = "urn:cargowatch:agent:";
+const BATCH_REJECTION_TYPE_URL: &str = "type.googleapis.com/cargowatch.ingest.v1.BatchRejection";
 
 #[derive(Debug, Error)]
 pub(crate) enum GrpcError {
@@ -54,6 +56,8 @@ pub(crate) enum GrpcError {
     Access(Code),
     #[error("CargoWatch rejected the request ({0:?})")]
     RejectedRequest(Code),
+    #[error("CargoWatch permanently rejected the batch ({0:?})")]
+    RejectedBatch(Code),
     #[error("CargoWatch is temporarily unavailable ({0:?})")]
     Unavailable(Code),
     #[error("gRPC request failed ({0:?})")]
@@ -70,6 +74,21 @@ pub(crate) enum GrpcError {
     NonCanonicalReceiptId,
     #[error("gRPC receipt batch ID does not match")]
     ReceiptMismatch,
+}
+
+fn batch_status(status: Status, id: Uuid) -> GrpcError {
+    let code = status.code();
+    if matches!(code, Code::InvalidArgument | Code::ResourceExhausted)
+        && let Ok(rich_status) = tonic_types::pb::Status::decode(status.details())
+        && rich_status.code == i32::from(code)
+        && let [detail] = rich_status.details.as_slice()
+        && detail.type_url == BATCH_REJECTION_TYPE_URL
+        && let Ok(rejection) = proto::BatchRejection::decode(detail.value.as_slice())
+        && rejection.id == id.to_string()
+    {
+        return GrpcError::RejectedBatch(code);
+    }
+    status.into()
 }
 
 impl From<Status> for GrpcError {
@@ -130,13 +149,14 @@ struct BatchStream {
 }
 
 impl BatchStream {
-    async fn open(channel: Channel, first: proto::Batch) -> Result<Self, GrpcError> {
+    async fn open(channel: Channel, first: proto::Batch, id: Uuid) -> Result<Self, GrpcError> {
         let (requests, pending) = mpsc::channel(REQUEST_BUFFER_BATCHES);
         // Supply the first batch while tonic awaits the response headers.
         let batches = tokio_stream::once(first).chain(ReceiverStream::new(pending));
         let receipts = IngestClient::new(channel)
             .stream(batches)
-            .await?
+            .await
+            .map_err(|status| batch_status(status, id))?
             .into_inner();
         Ok(Self { requests, receipts })
     }
@@ -211,6 +231,10 @@ impl GrpcPublisher {
 impl Publisher for GrpcPublisher {
     type Error = GrpcError;
 
+    fn is_permanent_rejection(error: &Self::Error) -> bool {
+        matches!(error, GrpcError::RejectedBatch(_))
+    }
+
     async fn publish(&self, batch: Batch) -> Result<Receipt, GrpcError> {
         let Batch {
             source,
@@ -235,12 +259,13 @@ impl Publisher for GrpcPublisher {
                     .map_err(|_| GrpcError::ClosedRequestStream)?;
                 stream
             } else {
-                BatchStream::open(self.channel.clone(), batch).await?
+                BatchStream::open(self.channel.clone(), batch, id).await?
             };
             let receipt = stream
                 .receipts
                 .message()
-                .await?
+                .await
+                .map_err(|status| batch_status(status, id))?
                 .ok_or(GrpcError::MissingReceipt)?;
             let batch_id = Uuid::parse_str(&receipt.id)?;
             if batch_id.to_string() != receipt.id {
@@ -297,7 +322,7 @@ mod tests {
     #[derive(Default)]
     struct TestIngest {
         streams: Arc<AtomicUsize>,
-        reject_first: Arc<std::sync::Mutex<Option<Code>>>,
+        reject_first: Arc<std::sync::Mutex<Option<Status>>>,
     }
 
     #[tonic::async_trait]
@@ -317,11 +342,12 @@ mod tests {
             let receipts = request.into_inner().map(move |batch| {
                 let batch = batch?;
                 if batch.id == FIRST_BATCH.to_string()
-                    && let Some(code) = *reject_first
+                    && let Some(status) = reject_first
                         .lock()
                         .map_err(|_| Status::internal("test state poisoned"))?
+                        .clone()
                 {
-                    return Err(Status::new(code, "fixture rejection"));
+                    return Err(status);
                 }
                 let retry = batch.id == RETRIED_BATCH.to_string();
                 Ok(proto::Receipt {
@@ -335,6 +361,23 @@ mod tests {
             });
             Ok(Response::new(Box::pin(receipts)))
         }
+    }
+
+    fn rejection_status(code: Code, id: Uuid) -> Status {
+        let detail = proto::BatchRejection { id: id.to_string() };
+        let details = tonic_types::pb::Status {
+            code: i32::from(code),
+            message: "fixture rejection".into(),
+            details: vec![prost_types::Any {
+                type_url: BATCH_REJECTION_TYPE_URL.into(),
+                value: detail.encode_to_vec(),
+            }],
+        };
+        Status::with_details(
+            code,
+            details.message.clone(),
+            details.encode_to_vec().into(),
+        )
     }
 
     #[test]
@@ -379,18 +422,21 @@ mod tests {
                 .await?;
         }
 
-        let reject = |code| -> io::Result<()> {
+        let reject = |status| -> io::Result<()> {
             *reject_first
                 .lock()
-                .map_err(|_| io::Error::other("test state poisoned"))? = code;
+                .map_err(|_| io::Error::other("test state poisoned"))? = status;
             Ok(())
         };
-        for code in [
-            Code::InvalidArgument,
-            Code::PermissionDenied,
-            Code::Unavailable,
+        for status in [
+            Status::invalid_argument("fixture rejection"),
+            Status::permission_denied("fixture rejection"),
+            Status::unavailable("fixture rejection"),
+            Status::resource_exhausted("fixture rejection"),
+            rejection_status(Code::InvalidArgument, LAST_BATCH),
         ] {
-            reject(Some(code))?;
+            let code = status.code();
+            reject(Some(status))?;
             let Err(DeliveryError::Publish { batch_id, error }) = queue.flush(LAST_BATCH).await
             else {
                 return Err(io::Error::other("expected the first batch to block delivery").into());
@@ -401,6 +447,7 @@ mod tests {
                     actual == Code::InvalidArgument && actual == code,
                 GrpcError::Access(actual) => actual == Code::PermissionDenied && actual == code,
                 GrpcError::Unavailable(actual) => actual == Code::Unavailable && actual == code,
+                GrpcError::Request(actual) => actual == Code::ResourceExhausted && actual == code,
                 _ => false,
             });
         }
@@ -421,6 +468,85 @@ mod tests {
                 .batch_id,
             LAST_BATCH
         );
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_quarantines_the_matching_rejection_and_delivers_the_next_batch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = Endpoint::from_shared(format!("http://{}", listener.local_addr()?))?;
+        let code = Code::ResourceExhausted;
+        let ingest = TestIngest {
+            reject_first: Arc::new(std::sync::Mutex::new(Some(rejection_status(
+                code,
+                FIRST_BATCH,
+            )))),
+            ..TestIngest::default()
+        };
+        let streams = Arc::clone(&ingest.streams);
+        let server = tokio::spawn(
+            Server::builder()
+                .add_service(IngestServer::new(ingest))
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+        let directory = tempfile::tempdir()?;
+        let queue = DeliveryQueue::new(
+            GrpcPublisher {
+                agent_id: Uuid::nil(),
+                channel: endpoint.connect_lazy(),
+                stream: Arc::default(),
+            },
+            Spool::open(
+                directory.path().into(),
+                "spool".into(),
+                TEST_SPOOL_LIMIT_BYTES,
+                DEFAULT_MAX_FILES,
+                "test".into(),
+            )
+            .await?,
+        );
+        let spool = directory.path().join("spool");
+        let first = AuditBatch::new(FIRST_BATCH, b"rejected".to_vec())?;
+        queue.write(first, None).await?;
+        let original = fs::read_dir(&spool)?
+            .collect::<io::Result<Vec<_>>>()?
+            .into_iter()
+            .find(|entry| entry.path().extension().is_some_and(|ext| ext == "batch"))
+            .ok_or("queued batch file missing")?;
+        let bytes = fs::read(original.path())?;
+        let last = AuditBatch::new(LAST_BATCH, b"accepted".to_vec())?;
+        assert_eq!(
+            queue
+                .import(last.into())
+                .await?
+                .ok_or("no receipt")?
+                .batch_id,
+            LAST_BATCH
+        );
+        assert_eq!(streams.load(Ordering::Relaxed), 2);
+        assert!(!original.path().exists());
+        let quarantined = fs::read_dir(&spool)?
+            .collect::<io::Result<Vec<_>>>()?
+            .into_iter()
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("quarantine-")
+            })
+            .ok_or("quarantined batch file missing")?;
+        assert_eq!(fs::read(quarantined.path())?, bytes);
+
+        let rejected = AuditBatch::new(FIRST_BATCH, b"rejected".to_vec())?;
+        assert!(matches!(
+            queue.import(rejected.into()).await,
+            Err(DeliveryError::Rejected {
+                batch_id: FIRST_BATCH,
+                error: GrpcError::RejectedBatch(Code::ResourceExhausted),
+            })
+        ));
         server.abort();
         Ok(())
     }

@@ -25,6 +25,7 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi
 tokio-stream = "0.1"
 tonic = { version = "0.14", default-features = false, features = ["channel", "codegen", "tls-ring"] }
 tonic-prost = "0.14"
+tonic-types = { version = "0.14", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 uuid = { version = "1", features = ["serde", "v5"] }
@@ -35,6 +36,7 @@ rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
 fastrand = "2"
+prost-types = "0.14"
 tokio-stream = { version = "0.1", features = ["net"] }
 tonic = { version = "0.14", default-features = false, features = ["router", "server"] }
 tower = { version = "0.5", features = ["util"] }

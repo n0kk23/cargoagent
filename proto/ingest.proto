@@ -9,7 +9,8 @@ option go_package = "cargowatch/internal/ingest/v1;ingestv1";
 service Ingest {
   // Records startup and periodic contact. The authenticated agent identifies its cluster.
   rpc Ready(ReadyRequest) returns (google.protobuf.Empty);
-  // A batch can be retried unchanged with the same ID after reconnecting.
+  // After reconnecting, retry the batch unchanged unless the status includes
+  // a BatchRejection for its ID.
   rpc Stream(stream Batch) returns (stream Receipt);
 }
 
@@ -42,10 +43,17 @@ message Batch {
   bytes payload = 3;
 }
 
-// Receipt confirms that JetStream accepted the batch. Processing is asynchronous.
+// Receipt confirms that the broker accepted the batch. Processing is asynchronous.
 message Receipt {
   string id = 1;
   bool duplicate = 2;
+}
+
+// A gRPC status detail for a batch rejected before broker publication.
+// Sent only for an empty payload (INVALID_ARGUMENT) or a payload above the
+// fixed limit (RESOURCE_EXHAUSTED). The ID is the canonical UUID of that batch.
+message BatchRejection {
+  string id = 1;
 }
 
 // Published only by the backend. Routing identifiers come from the registry

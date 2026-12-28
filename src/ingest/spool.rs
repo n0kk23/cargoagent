@@ -110,6 +110,14 @@ impl Spool {
         self.on_disk(move |queue| queue.acknowledge(id)).await
     }
 
+    pub(super) async fn quarantine(&self, id: Uuid, reason: String) -> io::Result<()> {
+        self.on_disk(move |queue| {
+            let entry = queue.head(id)?;
+            queue.quarantine(entry, &reason)
+        })
+        .await
+    }
+
     pub(super) async fn status(&self) -> io::Result<QueueStatus> {
         self.on_disk(|queue| Ok(queue.status())).await
     }
@@ -487,19 +495,7 @@ impl Queue {
             match entry.read(&self.path) {
                 Ok(batch) => return Ok(Some(batch)),
                 Err(error) if error.kind() == ErrorKind::InvalidData => {
-                    // Move the bad record atomically within the same directory before advancing.
-                    let quarantine_path = entry.quarantine_path(&self.path);
-                    fs::rename(entry.path(&self.path), &quarantine_path)?;
-                    self.remove_front(entry);
-                    self.quarantined_total += 1;
-                    tracing::warn!(
-                        batch_id = %entry.id,
-                        quarantine_path = %quarantine_path.display(),
-                        spool_quarantined_batches_total = self.quarantined_total,
-                        %error,
-                        "Quarantined corrupt disk queue record"
-                    );
-                    self.sync_directory()?;
+                    self.quarantine(entry, &error.to_string())?;
                 }
                 Err(error) => return Err(error),
             }
@@ -507,18 +503,38 @@ impl Queue {
         Ok(None)
     }
 
-    fn acknowledge(&mut self, id: Uuid) -> io::Result<()> {
-        let entry = self
-            .entries
+    fn head(&self, id: Uuid) -> io::Result<Entry> {
+        self.entries
             .front()
             .filter(|entry| entry.id == id)
             .copied()
             .ok_or_else(|| {
                 io::Error::new(
                     ErrorKind::InvalidInput,
-                    "disk queue acknowledgement is out of order",
+                    "disk queue head does not match batch UUID",
                 )
-            })?;
+            })
+    }
+
+    fn quarantine(&mut self, entry: Entry, reason: &str) -> io::Result<()> {
+        // Move the record atomically within the same directory before advancing.
+        let quarantine_path = entry.quarantine_path(&self.path);
+        fs::rename(entry.path(&self.path), &quarantine_path)?;
+        self.remove_front(entry);
+        self.quarantined_total += 1;
+        self.sync_directory()?;
+        tracing::warn!(
+            batch_id = %entry.id,
+            quarantine_path = %quarantine_path.display(),
+            spool_quarantined_batches_total = self.quarantined_total,
+            reason,
+            "Quarantined disk queue record"
+        );
+        Ok(())
+    }
+
+    fn acknowledge(&mut self, id: Uuid) -> io::Result<()> {
+        let entry = self.head(id)?;
         fs::remove_file(entry.path(&self.path))?;
         self.remove_front(entry);
         self.sync_directory()?;
