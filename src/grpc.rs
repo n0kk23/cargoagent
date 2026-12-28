@@ -50,6 +50,12 @@ pub(crate) enum GrpcError {
         "agent certificate must contain exactly one canonical CargoWatch agent UUID in its URI SAN"
     )]
     InvalidAgentIdentity,
+    #[error("CargoWatch denied agent access ({0:?})")]
+    Access(Code),
+    #[error("CargoWatch rejected the request ({0:?})")]
+    RejectedRequest(Code),
+    #[error("CargoWatch is temporarily unavailable ({0:?})")]
+    Unavailable(Code),
     #[error("gRPC request failed ({0:?})")]
     Request(Code),
     #[error("timed out waiting for CargoWatch")]
@@ -68,7 +74,15 @@ pub(crate) enum GrpcError {
 
 impl From<Status> for GrpcError {
     fn from(status: Status) -> Self {
-        Self::Request(status.code())
+        let code = status.code();
+        match code {
+            Code::Unauthenticated | Code::PermissionDenied => Self::Access(code),
+            Code::InvalidArgument => Self::RejectedRequest(code),
+            Code::Unavailable | Code::DeadlineExceeded => Self::Unavailable(code),
+            // ResourceExhausted can describe a request size limit or temporary
+            // pressure. A gRPC status alone is insufficient to discard a batch.
+            _ => Self::Request(code),
+        }
     }
 }
 
@@ -272,6 +286,9 @@ mod tests {
     use proto::ingest_server::{Ingest, IngestServer};
 
     use super::*;
+    use crate::ingest::audit::AuditBatch;
+    use crate::ingest::delivery::{DeliveryError, DeliveryQueue};
+    use crate::ingest::spool::{DEFAULT_MAX_FILES, Spool, TEST_SPOOL_LIMIT_BYTES};
 
     const FIRST_BATCH: Uuid = Uuid::from_u128(1);
     const RETRIED_BATCH: Uuid = Uuid::from_u128(2);
@@ -280,6 +297,7 @@ mod tests {
     #[derive(Default)]
     struct TestIngest {
         streams: Arc<AtomicUsize>,
+        reject_first: Arc<std::sync::Mutex<Option<Code>>>,
     }
 
     #[tonic::async_trait]
@@ -295,8 +313,16 @@ mod tests {
             request: Request<Streaming<proto::Batch>>,
         ) -> Result<Response<Self::StreamStream>, Status> {
             let initial_stream = self.streams.fetch_add(1, Ordering::Relaxed) == 0;
+            let reject_first = Arc::clone(&self.reject_first);
             let receipts = request.into_inner().map(move |batch| {
                 let batch = batch?;
+                if batch.id == FIRST_BATCH.to_string()
+                    && let Some(code) = *reject_first
+                        .lock()
+                        .map_err(|_| Status::internal("test state poisoned"))?
+                {
+                    return Err(Status::new(code, "fixture rejection"));
+                }
                 let retry = batch.id == RETRIED_BATCH.to_string();
                 Ok(proto::Receipt {
                     id: if initial_stream && retry {
@@ -317,6 +343,86 @@ mod tests {
             agent_identity(b"invalid"),
             Err(GrpcError::InvalidAgentIdentity)
         ));
+    }
+
+    #[tokio::test]
+    async fn test_retains_rejected_head_and_delivers_in_order_after_recovery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = Endpoint::from_shared(format!("http://{}", listener.local_addr()?))?;
+        let ingest = TestIngest::default();
+        let reject_first = Arc::clone(&ingest.reject_first);
+        let server = tokio::spawn(
+            Server::builder()
+                .add_service(IngestServer::new(ingest))
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+        let directory = tempfile::tempdir()?;
+        let queue = DeliveryQueue::new(
+            GrpcPublisher {
+                agent_id: Uuid::nil(),
+                channel: endpoint.connect_lazy(),
+                stream: Arc::default(),
+            },
+            Spool::open(
+                directory.path().into(),
+                "spool".into(),
+                TEST_SPOOL_LIMIT_BYTES,
+                DEFAULT_MAX_FILES,
+                "test".into(),
+            )
+            .await?,
+        );
+        for id in [FIRST_BATCH, LAST_BATCH] {
+            queue
+                .write(AuditBatch::new(id, b"fixture".to_vec())?, None)
+                .await?;
+        }
+
+        let reject = |code| -> io::Result<()> {
+            *reject_first
+                .lock()
+                .map_err(|_| io::Error::other("test state poisoned"))? = code;
+            Ok(())
+        };
+        for code in [
+            Code::InvalidArgument,
+            Code::PermissionDenied,
+            Code::Unavailable,
+        ] {
+            reject(Some(code))?;
+            let Err(DeliveryError::Publish { batch_id, error }) = queue.flush(LAST_BATCH).await
+            else {
+                return Err(io::Error::other("expected the first batch to block delivery").into());
+            };
+            assert_eq!(batch_id, FIRST_BATCH);
+            assert!(match error {
+                GrpcError::RejectedRequest(actual) =>
+                    actual == Code::InvalidArgument && actual == code,
+                GrpcError::Access(actual) => actual == Code::PermissionDenied && actual == code,
+                GrpcError::Unavailable(actual) => actual == Code::Unavailable && actual == code,
+                _ => false,
+            });
+        }
+        reject(None)?;
+        assert_eq!(
+            queue
+                .flush(FIRST_BATCH)
+                .await?
+                .ok_or("first batch lost")?
+                .batch_id,
+            FIRST_BATCH
+        );
+        assert_eq!(
+            queue
+                .flush(LAST_BATCH)
+                .await?
+                .ok_or("second batch lost")?
+                .batch_id,
+            LAST_BATCH
+        );
+        server.abort();
+        Ok(())
     }
 
     #[tokio::test]

@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::batch::Batch;
 use super::export::Checkpoint;
-use super::spool::Spool;
+use super::spool::{QueueBackpressure, Spool};
 
 pub(crate) const REPLAY_INTERVAL: Duration = Duration::from_secs(5);
 pub(crate) const MAX_REPLAY_INTERVAL: Duration = Duration::from_secs(60);
@@ -38,8 +38,12 @@ pub(crate) enum SendError<B: StdError + 'static> {
 
 #[derive(Debug, Error)]
 pub(crate) enum DeliveryError<P: StdError + 'static> {
-    #[error(transparent)]
-    Publish(P),
+    #[error("could not deliver queued batch {batch_id}: {error}")]
+    Publish {
+        batch_id: Uuid,
+        #[source]
+        error: P,
+    },
     #[error("receipt batch ID does not match")]
     ReceiptMismatch,
     #[error("could not access the disk queue: {0}")]
@@ -88,7 +92,20 @@ impl<P: Publisher> DeliveryQueue<P> {
                         io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
                     ) =>
                 {
-                    tracing::warn!(batch_id = %id, %error, "Disk queue is full; waiting for space");
+                    let reason = match error
+                        .get_ref()
+                        .and_then(|cause| cause.downcast_ref::<QueueBackpressure>())
+                    {
+                        Some(QueueBackpressure::Limit) => "configured_limit",
+                        Some(QueueBackpressure::AwaitingQuarantine) => "awaiting_quarantine",
+                        None => "filesystem",
+                    };
+                    tracing::warn!(
+                        batch_id = %id,
+                        reason,
+                        %error,
+                        "Disk queue write blocked; waiting to retry"
+                    );
                     tokio::select! {
                         () = space_available => {},
                         () = sleep(REPLAY_INTERVAL) => {},
@@ -140,11 +157,14 @@ impl<P: Publisher> DeliveryQueue<P> {
             return Ok(None);
         };
         let id = batch.id;
-        let receipt = self
-            .publisher
-            .publish(batch)
-            .await
-            .map_err(DeliveryError::Publish)?;
+        let receipt =
+            self.publisher
+                .publish(batch)
+                .await
+                .map_err(|error| DeliveryError::Publish {
+                    batch_id: id,
+                    error,
+                })?;
         if receipt.batch_id != id {
             return Err(DeliveryError::ReceiptMismatch);
         }

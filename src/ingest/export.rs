@@ -37,13 +37,12 @@ pub(crate) async fn collect<P: Publisher>(
     batch_namespace: Uuid,
     select: fn(&[u8]) -> Option<Vec<u8>>,
 ) -> Result<(), CollectError> {
-    let resume = queue
+    let checkpoint = queue
         .spool
         .export_checkpoint()
         .await
-        .map_err(CollectError::Checkpoint)?
-        .filter(|checkpoint| checkpoint.path == path.as_os_str())
-        .map(|checkpoint| checkpoint.position);
+        .map_err(CollectError::Checkpoint)?;
+    let resume = checkpoint.and_then(|checkpoint| checkpoint.position_for(path));
     let mut export = Export {
         resume,
         ..Export::default()
@@ -134,6 +133,20 @@ async fn save_position<P: Publisher>(
 pub(crate) struct Checkpoint {
     path: OsString,
     position: Position,
+}
+
+impl Checkpoint {
+    fn position_for(self, path: &Path) -> Option<Position> {
+        if self.path == path.as_os_str() {
+            return Some(self.position);
+        }
+        tracing::warn!(
+            previous_path = %Path::new(&self.path).display(),
+            path = %path.display(),
+            "Export path changed; replaying retained files"
+        );
+        None
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -308,25 +321,41 @@ impl OpenExport {
             .iter()
             .map(|(stamp, path, metadata)| (Some(*stamp), path.as_path(), metadata))
             .chain(current.as_ref().map(|metadata| (None, active, metadata)));
-        if let Some(position) = resume {
-            if let Some((stamp, path, metadata)) = candidates.clone().find(|(_, _, metadata)| {
-                position.offset <= metadata.len() && position.identity.matches(metadata)
-            }) {
-                let Some(mut file) = Self::open(path, metadata, stamp).await? else {
-                    return Ok(None);
-                };
-                file.reader.seek(SeekFrom::Start(position.offset)).await?;
-                file.offset = position.offset;
-                return Ok(Some(file));
+        let replay_reason = if let Some(position) = resume {
+            if let Some((stamp, path, metadata)) = candidates
+                .clone()
+                .find(|(_, _, metadata)| position.identity.matches(metadata))
+            {
+                if position.offset > metadata.len() {
+                    Some("checkpoint_offset_past_end")
+                } else {
+                    let Some(mut file) = Self::open(path, metadata, stamp).await? else {
+                        return Ok(None);
+                    };
+                    file.reader.seek(SeekFrom::Start(position.offset)).await?;
+                    file.offset = position.offset;
+                    return Ok(Some(file));
+                }
+            } else if position.identity.created.is_none() {
+                Some("creation_time_unavailable")
+            } else {
+                Some("checkpoint_file_missing")
             }
-            if let Some((_, path, _)) = candidates.clone().next() {
-                tracing::warn!(path = %path.display(), "Export checkpoint could not be located; replaying retained files");
-            }
-        }
+        } else {
+            None
+        };
 
         // On first start or after losing the checkpoint file, recover every retained line.
         for (stamp, path, metadata) in candidates {
             if let Some(file) = Self::open(path, metadata, stamp).await? {
+                if let Some(reason) = replay_reason {
+                    tracing::warn!(
+                        path = %active.display(),
+                        first_file = %path.display(),
+                        reason,
+                        "Export checkpoint could not be used; replaying retained files"
+                    );
+                }
                 return Ok(Some(file));
             }
         }
@@ -708,6 +737,82 @@ mod tests {
             ReadLine::Complete
         ));
         assert_eq!(line, b"active");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_replays_oldest_retained_export_when_checkpoint_identity_is_unusable()
+    -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let active = dir.path().join("tetragon.log");
+        let missing = dir.path().join("tetragon-2026-12-19T05-19-01.000.log");
+        let retained = dir.path().join("tetragon-2026-12-19T05-19-02.000.log");
+        let first_line = b"already read\n";
+        fs::write(&missing, first_line).await?;
+        fs::write(&retained, first_line).await?;
+        fs::write(&active, b"active\n").await?;
+
+        let mut missing_identity = FileIdentity::from_metadata(&fs::metadata(&missing).await?);
+        missing_identity.created = missing_identity.created.or(Some(SystemTime::UNIX_EPOCH));
+        fs::remove_file(&missing).await?;
+        let mut no_creation_time = FileIdentity::from_metadata(&fs::metadata(&retained).await?);
+        no_creation_time.created = None;
+
+        for identity in [missing_identity, no_creation_time] {
+            let mut export = Export {
+                resume: Some(Position {
+                    identity,
+                    offset: first_line.len() as u64,
+                }),
+                ..Export::default()
+            };
+            let mut line = Vec::new();
+            assert!(matches!(
+                export.read_line(&active, &mut line).await?,
+                ReadLine::Complete
+            ));
+            assert_eq!(line, b"already read");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_collects_from_start_after_corrupt_checkpoint_or_changed_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let active = dir.path().join("tetragon.log");
+        let contents = b"retained line\n";
+        fs::write(&active, contents).await?;
+        let queue = open_queue(dir.path()).await?;
+        let checkpoint_file = dir.path().join("spool/export-checkpoint");
+        fs::write(&checkpoint_file, b"{").await?;
+        assert!(queue.spool.export_checkpoint().await?.is_none());
+        let recovered = collect_until_checkpoint(&active, &queue).await?;
+        assert_eq!(recovered.position.offset, contents.len() as u64);
+        queue
+            .spool
+            .acknowledge(
+                queue
+                    .spool
+                    .front()
+                    .await?
+                    .ok_or("expected batch after replay")?
+                    .id,
+            )
+            .await?;
+
+        let moved = dir.path().join("new-export.log");
+        fs::rename(&active, &moved).await?;
+        let mut export = Export {
+            resume: recovered.position_for(&moved),
+            ..Export::default()
+        };
+        let mut line = Vec::new();
+        assert!(matches!(
+            export.read_line(&moved, &mut line).await?,
+            ReadLine::Complete
+        ));
+        assert_eq!(line, b"retained line");
         Ok(())
     }
 

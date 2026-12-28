@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crc32c::crc32c_append;
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
@@ -28,6 +29,14 @@ pub(crate) const DEFAULT_MAX_FILES: usize = 16_384;
 // Diagnostic sample in files per input mode, bounded even if corruption recurs.
 const QUARANTINE_SLOTS: u64 = 16;
 const STATS_INTERVAL: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Error)]
+pub(super) enum QueueBackpressure {
+    #[error("configured disk queue limit reached")]
+    Limit,
+    #[error("existing disk queue record awaits quarantine")]
+    AwaitingQuarantine,
+}
 
 // 4 MiB gives delivery and webhook tests room to queue batches without testing backpressure.
 #[cfg(test)]
@@ -334,7 +343,7 @@ impl Queue {
                     // Let replay quarantine the original in order before accepting its retry.
                     io::Error::new(
                         ErrorKind::StorageFull,
-                        "existing disk queue record awaits quarantine",
+                        QueueBackpressure::AwaitingQuarantine,
                     )
                 } else {
                     error
@@ -356,7 +365,7 @@ impl Queue {
         {
             return Err(io::Error::new(
                 ErrorKind::StorageFull,
-                "configured disk queue limit reached",
+                QueueBackpressure::Limit,
             ));
         }
         let number = self.next_number;
