@@ -10,6 +10,7 @@ use thiserror::Error;
 use tokio::fs::{self, File};
 use tokio::io::{AsyncBufReadExt, AsyncSeekExt, BufReader, SeekFrom};
 use tokio::sync::Notify;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::batch::{Batch, BatchError, MAX_PAYLOAD_BYTES, Source};
@@ -18,6 +19,63 @@ use super::delivery::{DeliveryQueue, Publisher, SendError};
 /// Maximum records per outgoing batch.
 const MAX_BATCH_EVENTS: usize = 500;
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub(crate) enum RecordSkip {
+    #[error("event outside the collector's scope")]
+    Filtered,
+    #[error("invalid export JSON or field type")]
+    InvalidRecord,
+    #[error("missing a required event field")]
+    MissingField,
+    #[error("invalid event field value")]
+    InvalidField,
+    #[error("could not serialize the projected event")]
+    Projection,
+}
+
+#[derive(Default)]
+struct SkipCounts {
+    filtered: u64,
+    invalid_json_or_type: u64,
+    missing_fields: u64,
+    invalid_fields: u64,
+    projection_errors: u64,
+    oversized: u64,
+    partial_lines: u64,
+    checkpoint_replays: u64,
+    truncation_rewinds: u64,
+    possible_archive_gaps: u64,
+}
+
+impl SkipCounts {
+    fn record(&mut self, reason: RecordSkip) {
+        *match reason {
+            RecordSkip::Filtered => &mut self.filtered,
+            RecordSkip::InvalidRecord => &mut self.invalid_json_or_type,
+            RecordSkip::MissingField => &mut self.missing_fields,
+            RecordSkip::InvalidField => &mut self.invalid_fields,
+            RecordSkip::Projection => &mut self.projection_errors,
+        } += 1;
+    }
+
+    fn report(&self, path: &Path) {
+        tracing::info!(
+            path = %path.display(),
+            filtered = self.filtered,
+            invalid_json_or_type = self.invalid_json_or_type,
+            missing_fields = self.missing_fields,
+            invalid_fields = self.invalid_fields,
+            projection_errors = self.projection_errors,
+            oversized = self.oversized,
+            partial_lines = self.partial_lines,
+            checkpoint_replays = self.checkpoint_replays,
+            truncation_rewinds = self.truncation_rewinds,
+            possible_archive_gaps = self.possible_archive_gaps,
+            "Export input skips"
+        );
+    }
+}
 
 #[derive(Debug, Error)]
 pub(crate) enum CollectError {
@@ -35,16 +93,28 @@ pub(crate) async fn collect<P: Publisher>(
     ready: &Notify,
     source: Source,
     batch_namespace: Uuid,
-    select: fn(&[u8]) -> Option<Vec<u8>>,
+    select: fn(&[u8]) -> Result<Vec<u8>, RecordSkip>,
+    report_interval: Duration,
 ) -> Result<(), CollectError> {
     let checkpoint = queue
         .spool
         .export_checkpoint()
         .await
         .map_err(CollectError::Checkpoint)?;
-    let resume = checkpoint.and_then(|checkpoint| checkpoint.position_for(path));
+    let (resume, checkpoint_replays) = match checkpoint {
+        CheckpointLoad::Saved(checkpoint) => {
+            let resume = checkpoint.position_for(path);
+            (resume, u64::from(resume.is_none()))
+        }
+        CheckpointLoad::Corrupt => (None, 1),
+        CheckpointLoad::Missing => (None, 0),
+    };
     let mut export = Export {
         resume,
+        skips: SkipCounts {
+            checkpoint_replays,
+            ..SkipCounts::default()
+        },
         ..Export::default()
     };
     let mut saved = resume;
@@ -52,6 +122,7 @@ pub(crate) async fn collect<P: Publisher>(
     let mut payload = Vec::new();
     let mut events = 0;
     let mut reported_ready = false;
+    let mut last_report = Instant::now();
     let take_batch = |payload: &mut Vec<u8>| ExportBatch {
         source,
         namespace: batch_namespace,
@@ -59,6 +130,10 @@ pub(crate) async fn collect<P: Publisher>(
     };
 
     loop {
+        if last_report.elapsed() >= report_interval {
+            export.skips.report(path);
+            last_report = Instant::now();
+        }
         let previous = export.complete;
         let line = export.read_line(path, &mut buffer).await?;
         if !reported_ready && export.file.is_some() {
@@ -69,9 +144,15 @@ pub(crate) async fn collect<P: Publisher>(
             ReadLine::Complete => {
                 let record = select(&buffer);
                 buffer.clear();
-                let Some(record) = record else { continue };
+                let record = match record {
+                    Ok(record) => record,
+                    Err(reason) => {
+                        export.skips.record(reason);
+                        continue;
+                    }
+                };
                 if record.len() >= MAX_PAYLOAD_BYTES {
-                    tracing::warn!("exported event exceeds the ingest limit");
+                    export.skips.oversized += 1;
                     continue;
                 }
                 if events == MAX_BATCH_EVENTS
@@ -91,7 +172,7 @@ pub(crate) async fn collect<P: Publisher>(
                 payload.push(b'\n');
                 events += 1;
             }
-            ReadLine::Oversized => tracing::warn!("export line exceeds the ingest limit"),
+            ReadLine::Oversized => export.skips.oversized += 1,
             ReadLine::Pending => {
                 let batch = (events > 0).then(|| take_batch(&mut payload));
                 save_position(queue, path, export.complete, &mut saved, batch).await?;
@@ -133,6 +214,22 @@ async fn save_position<P: Publisher>(
 pub(crate) struct Checkpoint {
     path: OsString,
     position: Position,
+}
+
+pub(super) enum CheckpointLoad {
+    Saved(Checkpoint),
+    Missing,
+    Corrupt,
+}
+
+#[cfg(test)]
+impl CheckpointLoad {
+    fn into_saved(self) -> Option<Checkpoint> {
+        match self {
+            Self::Saved(checkpoint) => Some(checkpoint),
+            Self::Missing | Self::Corrupt => None,
+        }
+    }
 }
 
 impl Checkpoint {
@@ -205,6 +302,7 @@ struct Export {
     oversized: bool,
     resume: Option<Position>,
     complete: Option<Position>,
+    skips: SkipCounts,
 }
 
 struct OpenExport {
@@ -309,7 +407,7 @@ impl OpenExport {
         }))
     }
 
-    async fn start(active: &Path, resume: Option<Position>) -> io::Result<Option<Self>> {
+    async fn start(active: &Path, resume: Option<Position>) -> io::Result<Option<(Self, bool)>> {
         let expected = file_metadata(active).await?;
         let archives = archives(active).await?;
         let current = file_metadata(active).await?;
@@ -334,7 +432,7 @@ impl OpenExport {
                     };
                     file.reader.seek(SeekFrom::Start(position.offset)).await?;
                     file.offset = position.offset;
-                    return Ok(Some(file));
+                    return Ok(Some((file, false)));
                 }
             } else if position.identity.created.is_none() {
                 Some("creation_time_unavailable")
@@ -353,10 +451,11 @@ impl OpenExport {
                         path = %active.display(),
                         first_file = %path.display(),
                         reason,
+                        data_gap_possible = reason == "checkpoint_file_missing",
                         "Export checkpoint could not be used; replaying retained files"
                     );
                 }
-                return Ok(Some(file));
+                return Ok(Some((file, replay_reason.is_some())));
             }
         }
         Ok(None)
@@ -418,9 +517,10 @@ impl Export {
             let file = if let Some(file) = &mut self.file {
                 file
             } else {
-                let Some(file) = OpenExport::start(path, self.resume).await? else {
+                let Some((file, replayed)) = OpenExport::start(path, self.resume).await? else {
                     return Ok(ReadLine::Pending);
                 };
+                self.skips.checkpoint_replays += u64::from(replayed);
                 self.file.insert(file)
             };
 
@@ -442,9 +542,8 @@ impl Export {
                         identity: file.identity,
                         offset: 0,
                     });
-                    line.clear();
-                    self.oversized = false;
-                    tracing::warn!(path = %path.display(), "Export file truncated; restarting at the beginning");
+                    self.discard_partial(line);
+                    self.skips.truncation_rewinds += 1;
                     return Ok(ReadLine::Pending);
                 }
                 let previous = file.reader.get_ref().metadata().await?;
@@ -455,8 +554,10 @@ impl Export {
                     return Ok(ReadLine::Pending);
                 };
                 self.file = Some(next);
-                line.clear();
-                self.oversized = false;
+                // The descriptor lets us finish the unlinked file. Intermediate
+                // archives may have disappeared too, so the event count is unknown.
+                self.skips.possible_archive_gaps += u64::from(previous.nlink() == 0);
+                self.discard_partial(line);
                 continue;
             }
 
@@ -486,6 +587,15 @@ impl Export {
                 });
             }
         }
+    }
+
+    fn discard_partial(&mut self, line: &mut Vec<u8>) {
+        if !line.is_empty() || self.oversized {
+            self.skips.partial_lines += 1;
+            self.skips.oversized += u64::from(self.oversized);
+        }
+        line.clear();
+        self.oversized = false;
     }
 }
 
@@ -533,8 +643,11 @@ mod tests {
         Ok(DeliveryQueue::new(PublisherStub, spool))
     }
 
-    fn select_all(line: &[u8]) -> Option<Vec<u8>> {
-        (!line.is_empty()).then(|| line.to_vec())
+    fn select_all(line: &[u8]) -> Result<Vec<u8>, RecordSkip> {
+        if line.is_empty() {
+            return Err(RecordSkip::Filtered);
+        }
+        Ok(line.to_vec())
     }
 
     async fn collect_until_checkpoint(
@@ -544,14 +657,14 @@ mod tests {
         let ready = Notify::new();
         let checkpoint = async {
             loop {
-                if let Some(checkpoint) = queue.spool.export_checkpoint().await? {
+                if let CheckpointLoad::Saved(checkpoint) = queue.spool.export_checkpoint().await? {
                     return Ok::<_, io::Error>(checkpoint);
                 }
                 tokio::task::yield_now().await;
             }
         };
         tokio::select! {
-            result = collect(path, queue, &ready, Source::Tetragon, Uuid::from_u128(1), select_all) => {
+            result = collect(path, queue, &ready, Source::Tetragon, Uuid::from_u128(1), select_all, CHECKPOINT_TIMEOUT) => {
                 result?;
                 Err(io::Error::other("export collector stopped").into())
             }
@@ -664,6 +777,7 @@ mod tests {
                 export.read_line(&path, &mut line).await?,
                 ReadLine::Pending
             ));
+            assert_eq!(export.skips.partial_lines, 1);
         }
         Ok(())
     }
@@ -700,6 +814,7 @@ mod tests {
             .spool
             .export_checkpoint()
             .await?
+            .into_saved()
             .ok_or_else(|| io::Error::other("expected persisted export checkpoint"))?;
         assert!(saved.position == checkpoint.position);
         let mut export = Export {
@@ -772,6 +887,7 @@ mod tests {
                 ReadLine::Complete
             ));
             assert_eq!(line, b"already read");
+            assert_eq!(export.skips.checkpoint_replays, 1);
         }
         Ok(())
     }
@@ -786,7 +902,10 @@ mod tests {
         let queue = open_queue(dir.path()).await?;
         let checkpoint_file = dir.path().join("spool/export-checkpoint");
         fs::write(&checkpoint_file, b"{").await?;
-        assert!(queue.spool.export_checkpoint().await?.is_none());
+        assert!(matches!(
+            queue.spool.export_checkpoint().await?,
+            CheckpointLoad::Corrupt
+        ));
         let recovered = collect_until_checkpoint(&active, &queue).await?;
         assert_eq!(recovered.position.offset, contents.len() as u64);
         queue
@@ -840,7 +959,8 @@ mod tests {
                     &ready,
                     Source::Tetragon,
                     namespace,
-                    select_all
+                    select_all,
+                    CHECKPOINT_TIMEOUT
                 ),
                 fail_checkpoint
             )
@@ -862,6 +982,7 @@ mod tests {
             .spool
             .export_checkpoint()
             .await?
+            .into_saved()
             .ok_or_else(|| io::Error::other("expected the recovered export checkpoint"))?;
         assert_eq!(checkpoint.position.offset, first.len() as u64);
         assert!(
@@ -883,7 +1004,7 @@ mod tests {
             }
         };
         let batch = tokio::select! {
-            result = collect(&path, &queue, &ready, Source::Tetragon, namespace, select_all) => {
+            result = collect(&path, &queue, &ready, Source::Tetragon, namespace, select_all, CHECKPOINT_TIMEOUT) => {
                 result?;
                 return Err(io::Error::other("export collector stopped").into());
             }
@@ -961,6 +1082,7 @@ mod tests {
             .spool
             .export_checkpoint()
             .await?
+            .into_saved()
             .ok_or_else(|| io::Error::other("expected a checkpoint after truncation"))?;
         assert_eq!(checkpoint.position.offset, 0);
 

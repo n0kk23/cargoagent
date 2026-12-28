@@ -3,16 +3,17 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crc32c::crc32c_append;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
 use super::batch::{Batch, MAX_PAYLOAD_BYTES, Source};
-use super::export::Checkpoint;
+use super::export::{Checkpoint, CheckpointLoad};
 
 const DESTINATION: &str = "destination";
 const EXPORT_CHECKPOINT: &str = "export-checkpoint";
@@ -28,7 +29,6 @@ pub(crate) const MAX_FILE_BYTES: u64 = (MAX_PAYLOAD_BYTES + HEADER_BYTES) as u64
 pub(crate) const DEFAULT_MAX_FILES: usize = 16_384;
 // Diagnostic sample in files per input mode, bounded even if corruption recurs.
 const QUARANTINE_SLOTS: u64 = 16;
-const STATS_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Error)]
 pub(super) enum QueueBackpressure {
@@ -45,6 +45,17 @@ pub(crate) const TEST_SPOOL_LIMIT_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) struct Spool {
     state: Arc<Mutex<Queue>>,
     pub(super) space_available: Arc<Notify>,
+}
+
+pub(super) struct QueueStatus {
+    pub(super) bytes: u64,
+    pub(super) files: usize,
+    pub(super) max_bytes: u64,
+    pub(super) max_files: usize,
+    pub(super) oldest_age: Option<Duration>,
+    pub(super) last_acknowledged_at: Option<Timestamp>,
+    pub(super) quarantined_files: usize,
+    pub(super) quarantined_total: u64,
 }
 
 impl Spool {
@@ -99,19 +110,23 @@ impl Spool {
         self.on_disk(move |queue| queue.acknowledge(id)).await
     }
 
-    pub(super) async fn export_checkpoint(&self) -> io::Result<Option<Checkpoint>> {
+    pub(super) async fn status(&self) -> io::Result<QueueStatus> {
+        self.on_disk(|queue| Ok(queue.status())).await
+    }
+
+    pub(super) async fn export_checkpoint(&self) -> io::Result<CheckpointLoad> {
         self.on_disk(|queue| {
             let path = queue.path.join(EXPORT_CHECKPOINT);
             reject_non_regular_file(&path)?;
             match fs::read(path) {
                 Ok(bytes) => match serde_json::from_slice(&bytes) {
-                    Ok(checkpoint) => Ok(Some(checkpoint)),
+                    Ok(checkpoint) => Ok(CheckpointLoad::Saved(checkpoint)),
                     Err(error) => {
                         tracing::warn!(%error, "Invalid export checkpoint; replaying retained files");
-                        Ok(None)
+                        Ok(CheckpointLoad::Corrupt)
                     }
                 },
-                Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(CheckpointLoad::Missing),
                 Err(error) => Err(error),
             }
         })
@@ -163,10 +178,7 @@ impl Entry {
     }
 
     fn quarantine_path(self, directory: &Path) -> PathBuf {
-        directory.join(format!(
-            "{QUARANTINE_PREFIX}{}",
-            self.number % QUARANTINE_SLOTS
-        ))
+        quarantine_path(directory, self.number % QUARANTINE_SLOTS)
     }
 
     fn read(self, directory: &Path) -> io::Result<Batch> {
@@ -206,6 +218,10 @@ impl Entry {
     }
 }
 
+fn quarantine_path(directory: &Path, slot: u64) -> PathBuf {
+    directory.join(format!("{QUARANTINE_PREFIX}{slot}"))
+}
+
 struct Queue {
     path: PathBuf,
     directory: File,
@@ -218,7 +234,7 @@ struct Queue {
     next_number: u64,
     directory_dirty: bool,
     pending_export: Option<Uuid>,
-    last_stats: Instant,
+    last_acknowledged_at: Option<Timestamp>,
     quarantined_total: u64,
     space_available: Arc<Notify>,
 }
@@ -320,7 +336,7 @@ impl Queue {
             next_number,
             directory_dirty: false,
             pending_export,
-            last_stats: Instant::now(),
+            last_acknowledged_at: None,
             quarantined_total: 0,
             space_available: Arc::new(Notify::new()),
         };
@@ -441,19 +457,32 @@ impl Queue {
         Ok(())
     }
 
+    fn status(&self) -> QueueStatus {
+        let oldest_age = self.entries.front().and_then(|entry| {
+            fs::metadata(entry.path(&self.path))
+                .ok()?
+                .modified()
+                .ok()?
+                .elapsed()
+                .ok()
+        });
+        let quarantined_files = (0..QUARANTINE_SLOTS)
+            .filter(|&slot| quarantine_path(&self.path, slot).is_file())
+            .count();
+        QueueStatus {
+            bytes: self.bytes_used,
+            files: self.entries.len(),
+            max_bytes: self.max_bytes,
+            max_files: self.max_files,
+            oldest_age,
+            last_acknowledged_at: self.last_acknowledged_at,
+            quarantined_files,
+            quarantined_total: self.quarantined_total,
+        }
+    }
+
     fn front(&mut self) -> io::Result<Option<Batch>> {
         self.finish_export_checkpoint()?;
-        if self.last_stats.elapsed() >= STATS_INTERVAL {
-            tracing::info!(
-                bytes = self.bytes_used,
-                limit_bytes = self.max_bytes,
-                batches = self.entries.len(),
-                limit_files = self.max_files,
-                spool_quarantined_batches_total = self.quarantined_total,
-                "Disk queue usage"
-            );
-            self.last_stats = Instant::now();
-        }
         while let Some(entry) = self.entries.front().copied() {
             match entry.read(&self.path) {
                 Ok(batch) => return Ok(Some(batch)),
@@ -492,7 +521,9 @@ impl Queue {
             })?;
         fs::remove_file(entry.path(&self.path))?;
         self.remove_front(entry);
-        self.sync_directory()
+        self.sync_directory()?;
+        self.last_acknowledged_at = Some(Timestamp::now());
+        Ok(())
     }
 
     fn remove_front(&mut self, entry: Entry) {
@@ -681,7 +712,17 @@ mod tests {
         )?;
         assert!(!abandoned.exists());
         assert_eq!(queue.front()?.map(|batch| batch.id), Some(first));
+        let status = queue.status();
+        assert_eq!(status.files, 2);
+        assert_eq!(
+            status.bytes,
+            (2 * HEADER_BYTES + b"audit".len() + b"process".len()) as u64
+        );
+        assert_eq!(status.max_bytes, MAX_FILE_BYTES);
+        assert_eq!(status.max_files, DEFAULT_MAX_FILES);
+        assert!(status.last_acknowledged_at.is_none());
         queue.acknowledge(first)?;
+        assert!(queue.status().last_acknowledged_at.is_some());
         drop(queue);
 
         assert!(
@@ -697,6 +738,7 @@ mod tests {
         assert_eq!(queue.front()?.map(|batch| batch.id), Some(second));
         queue.acknowledge(second)?;
         assert!(queue.front()?.is_none());
+        assert!(queue.status().oldest_age.is_none());
         Ok(())
     }
 
@@ -791,10 +833,15 @@ mod tests {
         assert_eq!(queue.front()?.map(|batch| batch.id), Some(next_id));
         assert!(!file.exists());
         assert_eq!(fs::read(entry.quarantine_path(&path))?, bytes);
-        assert_eq!(queue.quarantined_total, 1);
+        let status = queue.status();
+        assert_eq!(status.quarantined_files, 1);
+        assert_eq!(status.quarantined_total, 1);
         drop(queue);
 
         let mut queue = Queue::open(path, MAX_FILE_BYTES, DEFAULT_MAX_FILES, DESTINATION_URL)?;
+        let status = queue.status();
+        assert_eq!(status.quarantined_files, 1);
+        assert_eq!(status.quarantined_total, 0);
         assert_eq!(queue.front()?.map(|batch| batch.id), Some(next_id));
         queue.acknowledge(next_id)?;
         assert!(queue.front()?.is_none());

@@ -1,5 +1,6 @@
 use std::net::IpAddr;
 use std::path::Path;
+use std::time::Duration;
 
 use garde::Validate;
 use jiff::Timestamp;
@@ -9,7 +10,7 @@ use uuid::{NonNilUuid, Uuid};
 
 use crate::ingest::batch::Source;
 use crate::ingest::delivery::{DeliveryQueue, Publisher};
-use crate::ingest::export::{self, CollectError};
+use crate::ingest::export::{self, CollectError, RecordSkip};
 
 const BATCH_NAMESPACE: Uuid = Uuid::from_u128(0x6a1f_c2ee_0660_4bc0_81e0_35bb_d24f_902f);
 
@@ -17,8 +18,18 @@ pub(crate) async fn collect<P: Publisher>(
     path: &Path,
     queue: &DeliveryQueue<P>,
     ready: &Notify,
+    report_interval: Duration,
 ) -> Result<(), CollectError> {
-    export::collect(path, queue, ready, Source::Hubble, BATCH_NAMESPACE, select).await
+    export::collect(
+        path,
+        queue,
+        ready,
+        Source::Hubble,
+        BATCH_NAMESPACE,
+        select,
+        report_interval,
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -29,7 +40,7 @@ struct Export {
 #[derive(Deserialize, Validate)]
 #[garde(allow_unvalidated)]
 struct Flow {
-    uuid: String,
+    uuid: Option<String>,
     time: Option<Timestamp>,
     #[serde(default, alias = "nodeName")]
     #[garde(length(min = 1))]
@@ -162,19 +173,20 @@ struct Endpoint {
     pod_name: Option<String>,
 }
 
-fn select(line: &[u8]) -> Option<Vec<u8>> {
+fn select(line: &[u8]) -> Result<Vec<u8>, RecordSkip> {
     let flow = serde_json::from_slice::<Export>(line)
-        .inspect_err(|_| tracing::warn!("invalid Hubble export record"))
-        .ok()?
-        .flow?;
-    flow.validate().ok()?;
-
-    let id = NonNilUuid::try_from(Uuid::parse_str(&flow.uuid).ok()?).ok()?;
-    let addresses = flow.ip?;
+        .map_err(|_| RecordSkip::InvalidRecord)?
+        .flow
+        .ok_or(RecordSkip::Filtered)?;
+    let addresses = flow.ip.as_ref().ok_or(RecordSkip::Filtered)?;
+    flow.validate().map_err(|_| RecordSkip::MissingField)?;
+    let raw_id = flow.uuid.as_deref().ok_or(RecordSkip::MissingField)?;
+    let id = NonNilUuid::try_from(Uuid::parse_str(raw_id).map_err(|_| RecordSkip::InvalidField)?)
+        .map_err(|_| RecordSkip::InvalidField)?;
     let (protocol, ports) = flow.l4.unwrap_or_default().transport();
     let observation = Observation {
         id: id.to_string(),
-        observed_at: flow.time?,
+        observed_at: flow.time.ok_or(RecordSkip::MissingField)?,
         node: flow.node_name,
         verdict: flow.verdict,
         drop_reason: flow.drop_reason_desc.filter(|value| !value.is_empty()),
@@ -193,9 +205,7 @@ fn select(line: &[u8]) -> Option<Vec<u8>> {
         },
     };
 
-    serde_json::to_vec(&observation)
-        .inspect_err(|_| tracing::warn!("could not serialize the Hubble observation"))
-        .ok()
+    serde_json::to_vec(&observation).map_err(|_| RecordSkip::Projection)
 }
 
 #[cfg(test)]
@@ -229,7 +239,7 @@ mod tests {
             "drop_reason_desc":"POLICY_DENIED",
             "l7":{"http":{"url":url}}
         }});
-        let bytes = select(&serde_json::to_vec(&record)?).ok_or("missing flow")?;
+        let bytes = select(&serde_json::to_vec(&record)?)?;
         let projected: Value = serde_json::from_slice(&bytes)?;
         assert_eq!(
             projected,
@@ -244,7 +254,7 @@ mod tests {
         );
         record["flow"]["drop_reason_desc"] = json!("");
         record["flow"]["destination"] = json!({"namespace":""});
-        let bytes = select(&serde_json::to_vec(&record)?).ok_or("missing flow")?;
+        let bytes = select(&serde_json::to_vec(&record)?)?;
         let projected: Value = serde_json::from_slice(&bytes)?;
         assert_eq!(projected.get("dropReason"), Some(&Value::Null));
         assert_eq!(
@@ -257,21 +267,31 @@ mod tests {
             .as_object_mut()
             .ok_or("missing flow object")?
             .remove("uuid");
-        assert!(select(&serde_json::to_vec(&missing_uuid)?).is_none());
+        assert_eq!(
+            select(&serde_json::to_vec(&missing_uuid)?),
+            Err(RecordSkip::MissingField)
+        );
 
-        for (field, value) in [
-            ("node_name", json!("")),
-            ("uuid", json!(Uuid::nil())),
-            ("uuid", json!("invalid")),
-            ("time", Value::Null),
+        for (field, value, reason) in [
+            ("node_name", json!(""), RecordSkip::MissingField),
+            ("uuid", json!(Uuid::nil()), RecordSkip::InvalidField),
+            ("uuid", json!("invalid"), RecordSkip::InvalidField),
+            ("time", Value::Null, RecordSkip::MissingField),
         ] {
             let mut invalid = record.clone();
             invalid["flow"][field] = value;
-            assert!(select(&serde_json::to_vec(&invalid)?).is_none(), "{field}");
+            assert_eq!(
+                select(&serde_json::to_vec(&invalid)?),
+                Err(reason),
+                "{field}"
+            );
         }
 
         record["flow"]["IP"] = Value::Null;
-        assert!(select(&serde_json::to_vec(&record)?).is_none());
+        assert_eq!(
+            select(&serde_json::to_vec(&record)?),
+            Err(RecordSkip::Filtered)
+        );
         Ok(())
     }
 }

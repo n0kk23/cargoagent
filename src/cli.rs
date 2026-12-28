@@ -15,6 +15,7 @@ use crate::ingest::spool::DEFAULT_MAX_FILES;
 use crate::webhook::WebhookConfig;
 
 const DEFAULT_REPORT_INTERVAL_SECONDS: i32 = 300;
+const DEFAULT_STATUS_INTERVAL_SECONDS: u64 = 30;
 const MIN_REPORT_INTERVAL_SECONDS: i64 = 1;
 const DEFAULT_IMPORT_TIMEOUT_SECONDS: u64 = 25;
 const DEFAULT_CONNECT_TIMEOUT_SECONDS: u64 = 5;
@@ -66,6 +67,10 @@ pub(crate) struct Args {
     /// Seconds between collector readiness reports
     #[arg(long, env = "CARGOWATCH_AGENT_REPORT_INTERVAL_SECONDS", default_value_t = DEFAULT_REPORT_INTERVAL_SECONDS, value_parser = clap::value_parser!(i32).range(MIN_REPORT_INTERVAL_SECONDS..))]
     pub(crate) report_interval_seconds: i32,
+
+    /// Seconds between local collector status reports
+    #[arg(long, env = "CARGOWATCH_AGENT_STATUS_INTERVAL_SECONDS", default_value_t = DEFAULT_STATUS_INTERVAL_SECONDS, value_parser = clap::value_parser!(u64).range(1..))]
+    pub(crate) status_interval_seconds: u64,
 
     /// Time budget in seconds for a one-shot Audit import, including replay.
     #[arg(long, env = "CARGOWATCH_AUDIT_IMPORT_TIMEOUT_SECONDS", default_value_t = DEFAULT_IMPORT_TIMEOUT_SECONDS, value_parser = clap::value_parser!(u64).range(1..))]

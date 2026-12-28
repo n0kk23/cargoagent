@@ -1,6 +1,7 @@
 mod record;
 
 use std::path::Path;
+use std::time::Duration;
 
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -15,6 +16,7 @@ pub(crate) async fn collect<P: Publisher>(
     path: &Path,
     queue: &DeliveryQueue<P>,
     ready: &Notify,
+    report_interval: Duration,
 ) -> Result<(), CollectError> {
     export::collect(
         path,
@@ -23,6 +25,7 @@ pub(crate) async fn collect<P: Publisher>(
         Source::Tetragon,
         BATCH_NAMESPACE,
         record::select,
+        report_interval,
     )
     .await
 }

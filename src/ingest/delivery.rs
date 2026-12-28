@@ -1,12 +1,14 @@
 use std::error::Error as StdError;
 use std::future::Future;
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use thiserror::Error;
 use tokio::sync::Notify;
-use tokio::time::sleep;
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep};
 use uuid::Uuid;
 
 use super::batch::Batch;
@@ -54,6 +56,23 @@ pub(crate) struct DeliveryQueue<P> {
     publisher: P,
     pub(super) spool: Spool,
     queued: Notify,
+    retrying: AtomicBool,
+    waiting_writers: AtomicUsize,
+    wait_millis: AtomicU64,
+}
+
+struct SpaceWait<'a> {
+    started: Instant,
+    waiting_writers: &'a AtomicUsize,
+    wait_millis: &'a AtomicU64,
+}
+
+impl Drop for SpaceWait<'_> {
+    fn drop(&mut self) {
+        let millis = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.wait_millis.fetch_add(millis, Ordering::Relaxed);
+        self.waiting_writers.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl<P: Publisher> DeliveryQueue<P> {
@@ -62,6 +81,9 @@ impl<P: Publisher> DeliveryQueue<P> {
             publisher,
             spool,
             queued: Notify::new(),
+            retrying: AtomicBool::new(false),
+            waiting_writers: AtomicUsize::new(0),
+            wait_millis: AtomicU64::new(0),
         }
     }
 
@@ -106,6 +128,13 @@ impl<P: Publisher> DeliveryQueue<P> {
                         %error,
                         "Disk queue write blocked; waiting to retry"
                     );
+                    self.waiting_writers.fetch_add(1, Ordering::Relaxed);
+                    // A webhook can give up while blocked. Account for that wait on drop.
+                    let _wait = SpaceWait {
+                        started: Instant::now(),
+                        waiting_writers: &self.waiting_writers,
+                        wait_millis: &self.wait_millis,
+                    };
                     tokio::select! {
                         () = space_available => {},
                         () = sleep(REPLAY_INTERVAL) => {},
@@ -188,8 +217,12 @@ impl<P: Publisher> DeliveryQueue<P> {
         let mut retry_delay = REPLAY_INTERVAL;
         loop {
             match self.deliver_next().await {
-                Ok(Some(_)) => retry_delay = REPLAY_INTERVAL,
+                Ok(Some(_)) => {
+                    self.retrying.store(false, Ordering::Relaxed);
+                    retry_delay = REPLAY_INTERVAL;
+                }
                 Ok(None) => {
+                    self.retrying.store(false, Ordering::Relaxed);
                     retry_delay = REPLAY_INTERVAL;
                     tokio::select! {
                         () = self.queued.notified() => {},
@@ -197,11 +230,63 @@ impl<P: Publisher> DeliveryQueue<P> {
                     }
                 }
                 Err(error) => {
+                    self.retrying.store(true, Ordering::Relaxed);
                     tracing::warn!(%error, retry_seconds = retry_delay.as_secs(), "Queued batch delivery failed");
                     sleep(retry_delay).await;
                     retry_delay = (retry_delay * 2).min(MAX_REPLAY_INTERVAL);
                 }
             }
+        }
+    }
+
+    pub(crate) async fn report_forever(
+        &self,
+        source: &str,
+        export_path: Option<&Path>,
+        cadence: Duration,
+    ) {
+        let mut ticker = interval(cadence);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            let status = match self.spool.status().await {
+                Ok(status) => status,
+                Err(error) => {
+                    tracing::warn!(source, %error, "Could not read disk queue status");
+                    continue;
+                }
+            };
+            let input_file = match export_path {
+                Some(path) => match tokio::fs::metadata(path).await {
+                    Ok(metadata) if metadata.is_file() => "available",
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => "missing",
+                    _ => "unavailable",
+                },
+                None => "not_applicable",
+            };
+            let delivery = if self.retrying.load(Ordering::Relaxed) {
+                "retrying"
+            } else if status.files == 0 {
+                "empty"
+            } else {
+                "pending"
+            };
+            tracing::info!(
+                source,
+                input_file,
+                delivery,
+                bytes = status.bytes,
+                limit_bytes = status.max_bytes,
+                batches = status.files,
+                limit_files = status.max_files,
+                oldest_batch_age_seconds = status.oldest_age.map(|age| age.as_secs()),
+                last_acknowledged_at = ?status.last_acknowledged_at,
+                waiting_writers = self.waiting_writers.load(Ordering::Relaxed),
+                space_wait_millis_total = self.wait_millis.load(Ordering::Relaxed),
+                quarantined_files = status.quarantined_files,
+                spool_quarantined_batches_total = status.quarantined_total,
+                "Collector status"
+            );
         }
     }
 }

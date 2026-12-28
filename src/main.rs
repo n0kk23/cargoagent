@@ -147,6 +147,18 @@ async fn run(args: Args, input: Input) -> Result<(), RunError> {
     }
     let replay_queue = Arc::clone(&queue);
     background.spawn(async move { replay_queue.replay_forever().await });
+    let status_queue = Arc::clone(&queue);
+    let source_name = input.spool_name();
+    let export_path = match &input {
+        Input::Tetragon(path) | Input::Hubble(path) => Some(path.clone()),
+        _ => None,
+    };
+    let status_interval = Duration::from_secs(args.status_interval_seconds);
+    background.spawn(async move {
+        status_queue
+            .report_forever(source_name, export_path.as_deref(), status_interval)
+            .await;
+    });
     match input {
         Input::File(_) => Ok(()),
         Input::Webhook(config) => webhook::serve(&config, queue, &ready)
@@ -155,7 +167,7 @@ async fn run(args: Args, input: Input) -> Result<(), RunError> {
         Input::WatchDeployments(namespaces) => deployment::watch(namespaces, &queue, &ready)
             .await
             .map_err(RunError::from),
-        Input::Hubble(path) => hubble::collect(&path, &queue, &ready)
+        Input::Hubble(path) => hubble::collect(&path, &queue, &ready, status_interval)
             .await
             .map_err(RunError::from),
         Input::WatchPodImages(node) => {
@@ -166,7 +178,7 @@ async fn run(args: Args, input: Input) -> Result<(), RunError> {
         Input::WatchPodSecurity(node) => pod_security::watch(&node, &queue, &ready)
             .await
             .map_err(RunError::from),
-        Input::Tetragon(path) => tetragon::collect(&path, &queue, &ready)
+        Input::Tetragon(path) => tetragon::collect(&path, &queue, &ready, status_interval)
             .await
             .map_err(RunError::from),
     }

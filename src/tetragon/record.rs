@@ -1,6 +1,8 @@
 use garde::Validate;
 use serde::{Deserialize, Serialize};
 
+use crate::ingest::export::RecordSkip;
+
 #[derive(Deserialize, Serialize)]
 struct Record {
     #[serde(alias = "nodeName")]
@@ -64,21 +66,26 @@ struct Image {
     name: Option<String>,
 }
 
-pub(super) fn select(line: &[u8]) -> Option<Vec<u8>> {
-    let mut record: Record = serde_json::from_slice(line)
-        .inspect_err(|_| tracing::warn!("Invalid Tetragon export record"))
-        .ok()?;
+pub(super) fn select(line: &[u8]) -> Result<Vec<u8>, RecordSkip> {
+    let mut record: Record = serde_json::from_slice(line).map_err(|_| RecordSkip::InvalidRecord)?;
     let process = if let Some(exec) = &record.process_exec {
         record.process_exit = None;
         &exec.process
     } else {
-        &record.process_exit.as_ref()?.process
+        &record
+            .process_exit
+            .as_ref()
+            .ok_or(RecordSkip::Filtered)?
+            .process
     };
-    process.validate().ok()?;
-
-    serde_json::to_vec(&record)
-        .inspect_err(|_| tracing::warn!("Could not serialize the Tetragon event"))
-        .ok()
+    process.validate().map_err(|_| {
+        if process.pod.is_none() {
+            RecordSkip::Filtered
+        } else {
+            RecordSkip::MissingField
+        }
+    })?;
+    serde_json::to_vec(&record).map_err(|_| RecordSkip::Projection)
 }
 
 #[cfg(test)]
@@ -161,7 +168,7 @@ mod tests {
                 input[field]["status"] = json!(7);
             }
 
-            let selected = select(&serde_json::to_vec(&input)?).ok_or("expected an event")?;
+            let selected = select(&serde_json::to_vec(&input)?)?;
             assert_eq!(serde_json::from_slice::<Value>(&selected)?, expected);
         }
         Ok(())
@@ -179,12 +186,22 @@ mod tests {
         let process = fields.remove("process_exec").ok_or("missing process")?;
         fields.insert("process_kprobe".into(), process);
 
-        assert!(select(&serde_json::to_vec(&unrelated)?).is_none());
-        assert!(select(&serde_json::to_vec(&host)?).is_none());
+        assert_eq!(
+            select(&serde_json::to_vec(&unrelated)?),
+            Err(RecordSkip::Filtered)
+        );
+        assert_eq!(
+            select(&serde_json::to_vec(&host)?),
+            Err(RecordSkip::Filtered)
+        );
+        assert_eq!(select(b"{"), Err(RecordSkip::InvalidRecord));
         for field in ["namespace", "name"] {
             let mut incomplete = serde_json::to_value(event(&mut rng))?;
             incomplete["process_exec"]["process"]["pod"][field] = json!("");
-            assert!(select(&serde_json::to_vec(&incomplete)?).is_none());
+            assert_eq!(
+                select(&serde_json::to_vec(&incomplete)?),
+                Err(RecordSkip::MissingField)
+            );
         }
         Ok(())
     }
