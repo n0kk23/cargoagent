@@ -30,7 +30,7 @@ pub(super) async fn publish<P: Publisher>(
     queue: &DeliveryQueue<P>,
     change: &Transition,
 ) -> Result<(), SendError<PrepareError>> {
-    let id = match queue.write(change).await {
+    let id = match queue.write(change, None).await {
         Ok(id) => id,
         Err(SendError::Prepare(PrepareError::Batch(BatchError::PayloadTooLarge))) => {
             let payload = serde_json::to_vec(change)

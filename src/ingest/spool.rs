@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crc32c::crc32c_append;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -14,6 +15,7 @@ use super::export::Checkpoint;
 
 const DESTINATION: &str = "destination";
 const EXPORT_CHECKPOINT: &str = "export-checkpoint";
+const PENDING_EXPORT_CHECKPOINT: &str = "export-checkpoint-pending";
 const TEMP_PREFIX: &str = ".spool-tmp-";
 const QUARANTINE_PREFIX: &str = "quarantine-";
 const FORMAT_VERSION: u8 = 1;
@@ -69,8 +71,13 @@ impl Spool {
         })
     }
 
-    pub(super) async fn append(&self, batch: Arc<Batch>) -> io::Result<()> {
-        self.on_disk(move |queue| queue.append(&batch)).await
+    pub(super) async fn append(
+        &self,
+        batch: Arc<Batch>,
+        checkpoint: Option<Arc<Checkpoint>>,
+    ) -> io::Result<()> {
+        self.on_disk(move |queue| queue.append(&batch, checkpoint.as_deref()))
+            .await
     }
 
     pub(super) async fn front(&self) -> io::Result<Option<Batch>> {
@@ -102,6 +109,7 @@ impl Spool {
 
     pub(super) async fn save_export_checkpoint(&self, checkpoint: Checkpoint) -> io::Result<()> {
         self.on_disk(move |queue| {
+            queue.finish_export_checkpoint()?;
             let bytes = serde_json::to_vec(&checkpoint)?;
             synced_temp_file(&queue.path, &[&bytes])?
                 .persist(queue.path.join(EXPORT_CHECKPOINT))
@@ -121,6 +129,14 @@ impl Spool {
             .await
             .map_err(io::Error::other)?
     }
+}
+
+#[derive(Deserialize, Serialize)]
+struct PendingCheckpoint<C> {
+    batch_id: Uuid,
+    // Flattening lets the staged file become the current checkpoint by rename alone.
+    #[serde(flatten)]
+    checkpoint: C,
 }
 
 #[derive(Clone, Copy)]
@@ -190,6 +206,7 @@ struct Queue {
     max_files: usize,
     next_number: u64,
     directory_dirty: bool,
+    pending_export: Option<Uuid>,
     last_stats: Instant,
     quarantined_total: u64,
 }
@@ -270,14 +287,17 @@ impl Queue {
             return Err(invalid("duplicate UUIDs in disk queue"));
         }
 
-        tracing::info!(
-            bytes = bytes_used,
-            limit_bytes = max_bytes,
-            batches = entries.len(),
-            limit_files = max_files,
-            "Opened disk queue"
-        );
-        Ok(Self {
+        let pending_path = path.join(PENDING_EXPORT_CHECKPOINT);
+        reject_non_regular_file(&pending_path)?;
+        let pending_export = match fs::read(pending_path) {
+            Ok(bytes) => {
+                let pending: PendingCheckpoint<Checkpoint> = serde_json::from_slice(&bytes)?;
+                Some(pending.batch_id)
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let mut queue = Self {
             path,
             directory,
             _lock: lock,
@@ -288,12 +308,23 @@ impl Queue {
             max_files,
             next_number,
             directory_dirty: false,
+            pending_export,
             last_stats: Instant::now(),
             quarantined_total: 0,
-        })
+        };
+        queue.finish_export_checkpoint()?;
+        tracing::info!(
+            bytes = bytes_used,
+            limit_bytes = max_bytes,
+            batches = queue.entries.len(),
+            limit_files = max_files,
+            "Opened disk queue"
+        );
+        Ok(queue)
     }
 
-    fn append(&mut self, batch: &Batch) -> io::Result<()> {
+    fn append(&mut self, batch: &Batch, checkpoint: Option<&Checkpoint>) -> io::Result<()> {
+        self.finish_export_checkpoint()?;
         if let Some(entry) = self.by_id.get(&batch.id) {
             let existing = entry.read(&self.path).map_err(|error| {
                 if error.kind() == ErrorKind::InvalidData {
@@ -312,7 +343,8 @@ impl Queue {
                     "queued batch UUID has different content",
                 ));
             }
-            return self.sync_directory();
+            self.stage_export_checkpoint(batch.id, checkpoint)?;
+            return self.finish_export_checkpoint();
         }
 
         let bytes = (batch.payload.len() + HEADER_BYTES) as u64;
@@ -343,6 +375,7 @@ impl Queue {
         };
         let header = [FORMAT_VERSION, tag];
         let checksum = checksum(batch.id, &header, &batch.payload).to_le_bytes();
+        self.stage_export_checkpoint(batch.id, checkpoint)?;
         write_file(
             &self.path,
             &entry.path(&self.path),
@@ -353,11 +386,51 @@ impl Queue {
         self.by_id.insert(entry.id, entry);
         self.bytes_used += entry.bytes;
         self.next_number = next_number;
-        self.sync_directory()
+        self.finish_export_checkpoint()
+    }
+
+    fn stage_export_checkpoint(
+        &mut self,
+        batch_id: Uuid,
+        checkpoint: Option<&Checkpoint>,
+    ) -> io::Result<()> {
+        if let Some(checkpoint) = checkpoint {
+            let bytes = serde_json::to_vec(&PendingCheckpoint {
+                batch_id,
+                checkpoint,
+            })?;
+            write_file(
+                &self.path,
+                &self.path.join(PENDING_EXPORT_CHECKPOINT),
+                &[&bytes],
+            )?;
+            self.pending_export = Some(batch_id);
+            self.directory_dirty = true;
+            self.sync_directory()?;
+        }
+        Ok(())
+    }
+
+    fn finish_export_checkpoint(&mut self) -> io::Result<()> {
+        self.sync_directory()?;
+        if let Some(batch_id) = self.pending_export {
+            // Recovery uses the same ordering as enqueue: the staged position reaches disk
+            // first, then the batch, then the position becomes current before delivery.
+            let pending = self.path.join(PENDING_EXPORT_CHECKPOINT);
+            if self.by_id.contains_key(&batch_id) {
+                fs::rename(pending, self.path.join(EXPORT_CHECKPOINT))?;
+            } else {
+                fs::remove_file(pending)?;
+            }
+            self.pending_export = None;
+            self.directory_dirty = true;
+            self.sync_directory()?;
+        }
+        Ok(())
     }
 
     fn front(&mut self) -> io::Result<Option<Batch>> {
-        self.sync_directory()?;
+        self.finish_export_checkpoint()?;
         if self.last_stats.elapsed() >= STATS_INTERVAL {
             tracing::info!(
                 bytes = self.bytes_used,
@@ -574,9 +647,12 @@ mod tests {
         let first = Uuid::from_u128(2);
         let second = Uuid::from_u128(1);
         let batch = Batch::new(Source::KubernetesAudit, first, b"audit".to_vec())?;
-        queue.append(&batch)?;
-        queue.append(&batch)?;
-        queue.append(&Batch::new(Source::Tetragon, second, b"process".to_vec())?)?;
+        queue.append(&batch, None)?;
+        queue.append(&batch, None)?;
+        queue.append(
+            &Batch::new(Source::Tetragon, second, b"process".to_vec())?,
+            None,
+        )?;
         assert!(queue.acknowledge(second).is_err());
         drop(queue);
 
@@ -639,18 +715,17 @@ mod tests {
         )?;
         let first = Uuid::from_u128(1);
         let second = Uuid::from_u128(2);
-        queue.append(&Batch::new(
-            Source::KubernetesAudit,
-            first,
-            vec![1; MAX_PAYLOAD_BYTES],
-        )?)?;
+        queue.append(
+            &Batch::new(Source::KubernetesAudit, first, vec![1; MAX_PAYLOAD_BYTES])?,
+            None,
+        )?;
         let batch = Batch::new(Source::DeploymentChange, second, b"change".to_vec())?;
         assert!(
-            matches!(queue.append(&batch), Err(error) if error.kind() == ErrorKind::StorageFull)
+            matches!(queue.append(&batch, None), Err(error) if error.kind() == ErrorKind::StorageFull)
         );
         assert_eq!(queue.front()?.map(|batch| batch.id), Some(first));
         queue.acknowledge(first)?;
-        queue.append(&batch)?;
+        queue.append(&batch, None)?;
         assert_eq!(queue.front()?.map(|batch| batch.id), Some(second));
         Ok(())
     }
@@ -667,8 +742,14 @@ mod tests {
             DEFAULT_MAX_FILES,
             DESTINATION_URL,
         )?;
-        queue.append(&Batch::new(Source::Tetragon, id, b"process".to_vec())?)?;
-        queue.append(&Batch::new(Source::Tetragon, next_id, b"next".to_vec())?)?;
+        queue.append(
+            &Batch::new(Source::Tetragon, id, b"process".to_vec())?,
+            None,
+        )?;
+        queue.append(
+            &Batch::new(Source::Tetragon, next_id, b"next".to_vec())?,
+            None,
+        )?;
         let entry = queue
             .entries
             .front()
@@ -710,10 +791,10 @@ mod tests {
         let first = Batch::new(Source::Tetragon, Uuid::from_u128(1), b"first".to_vec())?;
         let second = Batch::new(Source::Tetragon, Uuid::from_u128(2), b"second".to_vec())?;
         let mut queue = Queue::open(path.clone(), MAX_FILE_BYTES, MAX_FILES, DESTINATION_URL)?;
-        queue.append(&first)?;
-        queue.append(&first)?;
+        queue.append(&first, None)?;
+        queue.append(&first, None)?;
         assert!(
-            matches!(queue.append(&second), Err(error) if error.kind() == ErrorKind::StorageFull)
+            matches!(queue.append(&second, None), Err(error) if error.kind() == ErrorKind::StorageFull)
         );
         let entry = queue
             .entries
@@ -726,7 +807,7 @@ mod tests {
         let mut queue = Queue::open(path.clone(), MAX_FILE_BYTES, MAX_FILES, DESTINATION_URL)?;
         assert!(queue.front()?.is_none());
         assert!(entry.quarantine_path(&path).is_file());
-        queue.append(&second)?;
+        queue.append(&second, None)?;
         assert_eq!(queue.front()?.map(|batch| batch.id), Some(second.id));
         Ok(())
     }

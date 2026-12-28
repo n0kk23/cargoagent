@@ -10,6 +10,7 @@ use tokio::time::sleep;
 use uuid::Uuid;
 
 use super::batch::Batch;
+use super::export::Checkpoint;
 use super::spool::Spool;
 
 pub(crate) const REPLAY_INTERVAL: Duration = Duration::from_secs(5);
@@ -60,15 +61,24 @@ impl<P: Publisher> DeliveryQueue<P> {
         }
     }
 
-    pub(crate) async fn write<T>(&self, event: T) -> Result<Uuid, SendError<T::Error>>
+    pub(crate) async fn write<T>(
+        &self,
+        event: T,
+        checkpoint: Option<Checkpoint>,
+    ) -> Result<Uuid, SendError<T::Error>>
     where
         T: TryInto<Batch>,
         T::Error: StdError + 'static,
     {
         let batch = Arc::new(event.try_into().map_err(SendError::Prepare)?);
+        let checkpoint = checkpoint.map(Arc::new);
         let id = batch.id;
         loop {
-            match self.spool.append(Arc::clone(&batch)).await {
+            match self
+                .spool
+                .append(Arc::clone(&batch), checkpoint.clone())
+                .await
+            {
                 Ok(()) => break,
                 Err(error)
                     if matches!(
@@ -103,7 +113,7 @@ impl<P: Publisher> DeliveryQueue<P> {
         let batch = Arc::new(batch);
         let mut drained = false;
         loop {
-            match self.spool.append(Arc::clone(&batch)).await {
+            match self.spool.append(Arc::clone(&batch), None).await {
                 Ok(()) => return self.flush(id).await,
                 Err(error)
                     if !drained
@@ -236,7 +246,7 @@ mod tests {
         let newer = Uuid::from_u128(2);
         let payload = vec![b'a'; MAX_PAYLOAD_BYTES];
         queue
-            .write(AuditBatch::new(older, payload.clone())?)
+            .write(AuditBatch::new(older, payload.clone())?, None)
             .await?;
         let receipt = queue
             .import(AuditBatch::new(newer, payload)?.into())
@@ -271,7 +281,9 @@ mod tests {
         let queue = DeliveryQueue::new(RecordingPublisher::default(), spool);
         let id = Uuid::from_u128(1);
         let payload = b"audit".to_vec();
-        queue.write(AuditBatch::new(id, payload.clone())?).await?;
+        queue
+            .write(AuditBatch::new(id, payload.clone())?, None)
+            .await?;
         let record = fs::read_dir(path)?
             .collect::<io::Result<Vec<_>>>()?
             .into_iter()
@@ -329,7 +341,7 @@ mod tests {
             .await?,
         );
         let batch = AuditBatch::new(id, payload)?;
-        assert_eq!(queue.write(batch).await?, id);
+        assert_eq!(queue.write(batch, None).await?, id);
         assert!(matches!(
             queue.flush(id).await,
             Err(DeliveryError::ReceiptMismatch)
@@ -403,7 +415,7 @@ mod tests {
             .await?,
         );
         queue
-            .write(AuditBatch::new(id, b"persisted audit".to_vec())?)
+            .write(AuditBatch::new(id, b"persisted audit".to_vec())?, None)
             .await?;
         assert!(!queue.replay().await);
         assert_eq!(queue.spool.front().await?.map(|batch| batch.id), Some(id));
@@ -449,7 +461,7 @@ mod tests {
         let id = Uuid::from_u128(1);
         let scenario = async {
             queue
-                .write(AuditBatch::new(id, b"persisted audit".to_vec())?)
+                .write(AuditBatch::new(id, b"persisted audit".to_vec())?, None)
                 .await?;
             queue.publisher.observed.notified().await;
             assert_eq!(queue.spool.front().await?.map(|batch| batch.id), Some(id));

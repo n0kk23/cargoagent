@@ -14,7 +14,6 @@ use uuid::Uuid;
 
 use super::batch::{Batch, BatchError, MAX_PAYLOAD_BYTES, Source};
 use super::delivery::{DeliveryQueue, Publisher, SendError};
-use super::spool::Spool;
 
 /// Maximum records per outgoing batch.
 const MAX_BATCH_EVENTS: usize = 500;
@@ -79,8 +78,14 @@ pub(crate) async fn collect<P: Publisher>(
                 if events == MAX_BATCH_EVENTS
                     || payload.len() + record.len() + 1 > MAX_PAYLOAD_BYTES
                 {
-                    queue.write(take_batch(&mut payload)).await?;
-                    save_position(&queue.spool, path, previous, &mut saved).await?;
+                    save_position(
+                        queue,
+                        path,
+                        previous,
+                        &mut saved,
+                        Some(take_batch(&mut payload)),
+                    )
+                    .await?;
                     events = 0;
                 }
                 payload.extend_from_slice(&record);
@@ -89,40 +94,44 @@ pub(crate) async fn collect<P: Publisher>(
             }
             ReadLine::Oversized => tracing::warn!("export line exceeds the ingest limit"),
             ReadLine::Pending => {
-                if events > 0 {
-                    queue.write(take_batch(&mut payload)).await?;
-                    events = 0;
-                }
-                save_position(&queue.spool, path, export.complete, &mut saved).await?;
+                let batch = (events > 0).then(|| take_batch(&mut payload));
+                save_position(queue, path, export.complete, &mut saved, batch).await?;
+                events = 0;
                 tokio::time::sleep(POLL_INTERVAL).await;
             }
         }
     }
 }
 
-async fn save_position(
-    spool: &Spool,
+async fn save_position<P: Publisher>(
+    queue: &DeliveryQueue<P>,
     path: &Path,
     complete: Option<Position>,
     saved: &mut Option<Position>,
+    batch: Option<ExportBatch>,
 ) -> Result<(), CollectError> {
-    if let Some(position) = complete.filter(|position| Some(*position) != *saved) {
-        // The caller has queued every selected line through this boundary. A crash before
-        // the checkpoint is durable can replay lines, but cannot skip unqueued records.
-        spool
-            .save_export_checkpoint(Checkpoint {
-                path: path.as_os_str().to_owned(),
-                position,
-            })
-            .await
-            .map_err(CollectError::Checkpoint)?;
+    if let Some(position) = complete.filter(|position| batch.is_some() || Some(*position) != *saved)
+    {
+        let checkpoint = Checkpoint {
+            path: path.as_os_str().to_owned(),
+            position,
+        };
+        if let Some(batch) = batch {
+            queue.write(batch, Some(checkpoint)).await?;
+        } else {
+            queue
+                .spool
+                .save_export_checkpoint(checkpoint)
+                .await
+                .map_err(CollectError::Checkpoint)?;
+        }
         *saved = Some(position);
     }
     Ok(())
 }
 
 #[derive(Deserialize, Serialize)]
-pub(super) struct Checkpoint {
+pub(crate) struct Checkpoint {
     path: OsString,
     position: Position,
 }
@@ -460,7 +469,7 @@ mod tests {
 
     use super::*;
     use crate::ingest::delivery::Receipt;
-    use crate::ingest::spool::TEST_SPOOL_LIMIT_BYTES;
+    use crate::ingest::spool::{Spool, TEST_SPOOL_LIMIT_BYTES};
 
     // Use one queued file so the collector has to wait before persisting the next batch.
     const SINGLE_BATCH_QUEUE_FILES: usize = 1;
@@ -703,6 +712,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_resumes_after_batch_is_written_but_checkpoint_commit_fails()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events.log");
+        let checkpoint_path = dir.path().join("spool/export-checkpoint");
+        fs::write(&path, b"").await?;
+        let queue = open_queue(dir.path()).await?;
+        let ready = Notify::new();
+        let namespace = Uuid::from_u128(1);
+        let first = b"before restart\n";
+        let fail_checkpoint = async {
+            ready.notified().await;
+            fs::create_dir(&checkpoint_path).await?;
+            fs::write(&path, first).await
+        };
+        let (result, injected) = tokio::time::timeout(CHECKPOINT_TIMEOUT, async {
+            tokio::join!(
+                collect(
+                    &path,
+                    &queue,
+                    &ready,
+                    Source::Tetragon,
+                    namespace,
+                    select_all
+                ),
+                fail_checkpoint
+            )
+        })
+        .await?;
+        injected?;
+        assert!(result.is_err());
+        drop(queue);
+
+        fs::remove_dir(&checkpoint_path).await?;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .await?
+            .write_all(b"after restart\n")
+            .await?;
+        let queue = open_queue(dir.path()).await?;
+        let checkpoint = queue
+            .spool
+            .export_checkpoint()
+            .await?
+            .ok_or_else(|| io::Error::other("expected the recovered export checkpoint"))?;
+        assert_eq!(checkpoint.position.offset, first.len() as u64);
+        assert!(
+            queue
+                .flush(Uuid::new_v5(&namespace, first))
+                .await?
+                .is_some()
+        );
+        if checkpoint.position.identity.created.is_none() {
+            // Without creation time an export is deliberately replayed from the beginning.
+            return Ok(());
+        }
+        let next_batch = async {
+            loop {
+                if let Some(batch) = queue.spool.front().await? {
+                    return Ok::<_, io::Error>(batch);
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        let batch = tokio::select! {
+            result = collect(&path, &queue, &ready, Source::Tetragon, namespace, select_all) => {
+                result?;
+                return Err(io::Error::other("export collector stopped").into());
+            }
+            result = tokio::time::timeout(CHECKPOINT_TIMEOUT, next_batch) => result??,
+        };
+        assert_eq!(batch.payload, b"after restart\n");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_reads_retained_successor_after_open_archive_is_removed() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("events.log");
@@ -758,14 +844,14 @@ mod tests {
         ));
         line.clear();
         let mut saved = None;
-        save_position(&queue.spool, &path, export.complete, &mut saved).await?;
+        save_position(&queue, &path, export.complete, &mut saved, None).await?;
 
         fs::write(&path, b"n").await?;
         assert!(matches!(
             export.read_line(&path, &mut line).await?,
             ReadLine::Pending
         ));
-        save_position(&queue.spool, &path, export.complete, &mut saved).await?;
+        save_position(&queue, &path, export.complete, &mut saved, None).await?;
         let checkpoint = queue
             .spool
             .export_checkpoint()

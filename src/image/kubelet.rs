@@ -48,7 +48,7 @@ pub(super) async fn watch<P: Publisher>(
                     }
                     Err(error) => return Err(error.into()),
                 };
-                queue.write(batch).await?;
+                queue.write(batch, None).await?;
             }
             Ok(watcher::Event::InitDone) => {
                 if let Some(ready) = ready.take() {
