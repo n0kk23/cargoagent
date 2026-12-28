@@ -17,7 +17,9 @@ use std::time::Duration;
 
 use clap::Parser;
 use thiserror::Error;
+use tokio::signal;
 use tokio::sync::Notify;
+use tokio::task::JoinSet;
 
 use cli::{Args, Input, InputError};
 use grpc::{GrpcError, GrpcPublisher};
@@ -48,6 +50,8 @@ enum RunError {
     PodSecurity(#[from] pod_security::WatchError),
     #[error(transparent)]
     Export(#[from] ingest::export::CollectError),
+    #[error("could not listen for shutdown signals")]
+    Signal(#[source] io::Error),
 }
 
 #[tokio::main]
@@ -58,7 +62,7 @@ async fn main() -> ExitCode {
         .with_target(false)
         .init();
 
-    match run(args).await {
+    match start(args).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(error = %error, "CargoWatch agent failed");
@@ -67,8 +71,38 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(mut args: Args) -> Result<(), RunError> {
+async fn start(mut args: Args) -> Result<(), RunError> {
     let input = args.input()?;
+    if matches!(input, Input::File(_) | Input::Webhook(_)) {
+        return run(args, input).await;
+    }
+
+    // Tokio waits for already started blocking writes when main exits.
+    tokio::select! {
+        biased;
+        signal = shutdown_signal() => {
+            signal.map_err(RunError::Signal)?;
+            tracing::info!("Stopping collector after shutdown signal");
+            Ok(())
+        }
+        result = run(args, input) => result,
+    }
+}
+
+async fn shutdown_signal() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            _ = terminate.recv() => Ok(()),
+            result = signal::ctrl_c() => result,
+        }
+    }
+    #[cfg(not(unix))]
+    signal::ctrl_c().await
+}
+
+async fn run(args: Args, input: Input) -> Result<(), RunError> {
     let publisher = GrpcPublisher::from_pem_files(
         args.endpoint.clone(),
         &args.ca,
@@ -101,18 +135,19 @@ async fn run(mut args: Args) -> Result<(), RunError> {
         _ => std::env::var("CARGOWATCH_NODE_NAME").unwrap_or_default(),
     };
     let ready = Arc::new(Notify::new());
-    let report = source.map(|source| {
+    let mut background = JoinSet::new();
+    if let Some(source) = source {
         let ready = Arc::clone(&ready);
-        tokio::spawn(async move {
+        background.spawn(async move {
             ready.notified().await;
             publisher
                 .report_ready(source, node_name, args.report_interval_seconds)
                 .await;
-        })
-    });
+        });
+    }
     let replay_queue = Arc::clone(&queue);
-    let replay = tokio::spawn(async move { replay_queue.replay_forever().await });
-    let result = match input {
+    background.spawn(async move { replay_queue.replay_forever().await });
+    match input {
         Input::File(_) => Ok(()),
         Input::Webhook(config) => webhook::serve(&config, queue, &ready)
             .await
@@ -134,10 +169,5 @@ async fn run(mut args: Args) -> Result<(), RunError> {
         Input::Tetragon(path) => tetragon::collect(&path, &queue, &ready)
             .await
             .map_err(RunError::from),
-    };
-    if let Some(report) = report {
-        report.abort();
     }
-    replay.abort();
-    result
 }

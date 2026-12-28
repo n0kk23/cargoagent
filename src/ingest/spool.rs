@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crc32c::crc32c_append;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
 use super::batch::{Batch, MAX_PAYLOAD_BYTES, Source};
@@ -35,6 +35,7 @@ pub(crate) const TEST_SPOOL_LIMIT_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(crate) struct Spool {
     state: Arc<Mutex<Queue>>,
+    pub(super) space_available: Arc<Notify>,
 }
 
 impl Spool {
@@ -67,6 +68,7 @@ impl Spool {
         .await
         .map_err(io::Error::other)??;
         Ok(Self {
+            space_available: Arc::clone(&state.space_available),
             state: Arc::new(Mutex::new(state)),
         })
     }
@@ -209,6 +211,7 @@ struct Queue {
     pending_export: Option<Uuid>,
     last_stats: Instant,
     quarantined_total: u64,
+    space_available: Arc<Notify>,
 }
 
 impl Queue {
@@ -274,8 +277,7 @@ impl Queue {
 
         let next_number = entries
             .back()
-            .map_or(0, |entry| entry.number)
-            .checked_add(1)
+            .map_or(Some(1), |entry| entry.number.checked_add(1))
             .ok_or_else(|| invalid("disk queue sequence exhausted"))?;
         let bytes_used = entries.iter().try_fold(0_u64, |total, entry| {
             total
@@ -311,6 +313,7 @@ impl Queue {
             pending_export,
             last_stats: Instant::now(),
             quarantined_total: 0,
+            space_available: Arc::new(Notify::new()),
         };
         queue.finish_export_checkpoint()?;
         tracing::info!(
@@ -488,6 +491,7 @@ impl Queue {
         self.entries.pop_front();
         self.by_id.remove(&entry.id);
         self.bytes_used -= entry.bytes;
+        self.space_available.notify_waiters();
     }
 
     fn sync_directory(&mut self) -> io::Result<()> {
@@ -629,6 +633,8 @@ fn invalid(message: &'static str) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use futures::FutureExt;
+
     use super::*;
 
     const DESTINATION_URL: &str = "https://ingest.example.test";
@@ -720,11 +726,15 @@ mod tests {
             None,
         )?;
         let batch = Batch::new(Source::DeploymentChange, second, b"change".to_vec())?;
+        let space_available = Arc::clone(&queue.space_available);
+        let waiter = space_available.notified();
         assert!(
             matches!(queue.append(&batch, None), Err(error) if error.kind() == ErrorKind::StorageFull)
         );
+        assert!(space_available.notified().now_or_never().is_none());
         assert_eq!(queue.front()?.map(|batch| batch.id), Some(first));
         queue.acknowledge(first)?;
+        assert_eq!(waiter.now_or_never(), Some(()));
         queue.append(&batch, None)?;
         assert_eq!(queue.front()?.map(|batch| batch.id), Some(second));
         Ok(())
@@ -805,8 +815,13 @@ mod tests {
         fs::write(entry.path(&path), [])?;
 
         let mut queue = Queue::open(path.clone(), MAX_FILE_BYTES, MAX_FILES, DESTINATION_URL)?;
+        let space_available = Arc::clone(&queue.space_available);
+        let first_waiter = space_available.notified();
+        let second_waiter = space_available.notified();
         assert!(queue.front()?.is_none());
         assert!(entry.quarantine_path(&path).is_file());
+        assert_eq!(first_waiter.now_or_never(), Some(()));
+        assert_eq!(second_waiter.now_or_never(), Some(()));
         queue.append(&second, None)?;
         assert_eq!(queue.front()?.map(|batch| batch.id), Some(second.id));
         Ok(())

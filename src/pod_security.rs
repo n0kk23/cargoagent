@@ -12,7 +12,7 @@ use thiserror::Error;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use crate::ingest::batch::{Batch, BatchError, Source};
+use crate::ingest::batch::{Batch, BatchError, MAX_PAYLOAD_BYTES, Source};
 use crate::ingest::delivery::{DeliveryQueue, Publisher, SendError};
 use pod::Finding;
 
@@ -75,6 +75,31 @@ impl<'a> Observation<'a> {
             removed,
         })
     }
+
+    fn append_batches(mut self, batches: &mut Vec<Batch>) -> Result<(), WatchError> {
+        let payload = serde_json::to_vec(&self)?;
+        if payload.len() <= MAX_PAYLOAD_BYTES {
+            let id = Uuid::new_v5(&BATCH_NAMESPACE, &payload);
+            batches.push(Batch::new(Source::PodSecurity, id, payload)?);
+            return Ok(());
+        }
+        drop(payload);
+
+        // Bisect by finding count and measure each part as JSON to account for escaping.
+        let count = self.added.len() + self.removed.len();
+        if count <= 1 {
+            return Err(BatchError::PayloadTooLarge.into());
+        }
+        let middle = count / 2;
+        let added_middle = middle.min(self.added.len());
+        let second = Self {
+            added: self.added.split_off(added_middle),
+            removed: self.removed.split_off(middle - added_middle),
+            ..self
+        };
+        self.append_batches(batches)?;
+        second.append_batches(batches)
+    }
 }
 
 pub(crate) async fn watch<P: Publisher>(
@@ -111,26 +136,32 @@ pub(crate) async fn watch<P: Publisher>(
                 if spec.node_name.as_deref() != Some(node) {
                     continue;
                 }
+                if let Some(listed) = &mut listing {
+                    listed.insert(uid.clone());
+                }
                 let current = pod::findings(spec);
                 let previous = snapshots.get(uid);
                 if let Some(observation) =
                     Observation::compare(&pod, &current, previous, Timestamp::now())
                 {
-                    let payload = serde_json::to_vec(&observation)?;
-                    let id = Uuid::new_v5(&BATCH_NAMESPACE, &payload);
-                    match Batch::new(Source::PodSecurity, id, payload) {
-                        Ok(batch) => {
-                            queue.write(batch, None).await?;
+                    // Prepare all parts before writing so an oversized finding leaves the
+                    // previous snapshot available for comparison on the next update.
+                    let mut batches = Vec::new();
+                    match observation.append_batches(&mut batches) {
+                        Ok(()) => {
+                            for batch in batches {
+                                queue.write(batch, None).await?;
+                            }
                         }
-                        Err(BatchError::PayloadTooLarge) => tracing::warn!(
-                            pod_uid = uid,
-                            "Pod security observation exceeds the ingest limit"
-                        ),
-                        Err(error) => return Err(error.into()),
+                        Err(WatchError::Batch(BatchError::PayloadTooLarge)) => {
+                            tracing::warn!(
+                                pod_uid = uid,
+                                "Pod security observation exceeds the ingest limit for a single finding"
+                            );
+                            continue;
+                        }
+                        Err(error) => return Err(error),
                     }
-                }
-                if let Some(listed) = &mut listing {
-                    listed.insert(uid.clone());
                 }
                 snapshots.insert(uid.clone(), current);
             }
@@ -153,6 +184,73 @@ mod tests {
         Volume,
     };
     use kube::core::ObjectMeta;
+
+    #[test]
+    fn test_splits_oversized_observation_without_losing_findings() -> Result<(), WatchError> {
+        // Two individually fitting paths whose JSON escapes push the combined payload over the limit.
+        const PATH_BYTES: usize = MAX_PAYLOAD_BYTES / 3;
+        let current = pod::findings(&PodSpec {
+            volumes: Some(
+                ["first", "second"]
+                    .map(|name| Volume {
+                        name: name.into(),
+                        host_path: Some(HostPathVolumeSource {
+                            path: format!("/{}", "\"".repeat(PATH_BYTES)),
+                            ..HostPathVolumeSource::default()
+                        }),
+                        ..Volume::default()
+                    })
+                    .into(),
+            ),
+            ..PodSpec::default()
+        });
+        let previous = pod::findings(&PodSpec {
+            host_pid: Some(true),
+            ..PodSpec::default()
+        });
+        let observation = Observation {
+            node: "worker",
+            namespace: "demo",
+            pod: "workload",
+            pod_uid: "pod-uid",
+            observed_at: Timestamp::UNIX_EPOCH,
+            initial: false,
+            added: current.iter().collect(),
+            removed: previous.iter().collect(),
+        };
+        assert!(serde_json::to_vec(&observation)?.len() > MAX_PAYLOAD_BYTES);
+
+        let mut batches = Vec::new();
+        observation.append_batches(&mut batches)?;
+        let mut added = Vec::new();
+        let mut removed = Vec::new();
+        let mut ids = HashSet::new();
+        for batch in batches {
+            assert!(batch.source == Source::PodSecurity);
+            assert!(batch.payload.len() <= MAX_PAYLOAD_BYTES);
+            assert_eq!(batch.id, Uuid::new_v5(&BATCH_NAMESPACE, &batch.payload));
+            assert!(ids.insert(batch.id));
+            let part: serde_json::Value = serde_json::from_slice(&batch.payload)?;
+            assert_eq!(part["podUid"], "pod-uid");
+            assert_eq!(
+                part["observedAt"],
+                serde_json::to_value(Timestamp::UNIX_EPOCH)?
+            );
+            assert_eq!(part["initial"], false);
+            added.extend(serde_json::from_value::<Vec<serde_json::Value>>(
+                part["added"].clone(),
+            )?);
+            removed.extend(serde_json::from_value::<Vec<serde_json::Value>>(
+                part["removed"].clone(),
+            )?);
+        }
+        assert_eq!(serde_json::to_value(added)?, serde_json::to_value(current)?);
+        assert_eq!(
+            serde_json::to_value(removed)?,
+            serde_json::to_value(previous)?
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_reports_initial_findings_and_only_changed_fields() -> Result<(), serde_json::Error> {

@@ -20,7 +20,6 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::value::RawValue;
 use thiserror::Error;
-use tokio::signal;
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
@@ -30,6 +29,7 @@ use crate::ingest::audit::AuditBatch;
 use crate::ingest::batch::MAX_PAYLOAD_BYTES;
 use crate::ingest::delivery::{DeliveryQueue, Publisher};
 use crate::secret::Secret;
+use crate::shutdown_signal;
 
 const AUDIT_PATH: &str = "/v1/ingest/kubernetes-audit";
 // Leave time to respond before kube-apiserver's 30-second request timeout.
@@ -130,7 +130,8 @@ pub(crate) async fn serve(
     tokio::pin!(server);
     tokio::select! {
         result = &mut server => result?,
-        () = shutdown() => {
+        result = shutdown_signal() => {
+            result?;
             handle.graceful_shutdown(None);
             server.await?;
         }
@@ -175,18 +176,6 @@ async fn accept<P: Publisher>(
             StatusCode::SERVICE_UNAVAILABLE
         }
     }
-}
-
-async fn shutdown() {
-    #[cfg(unix)]
-    if let Ok(mut terminate) = signal::unix::signal(signal::unix::SignalKind::terminate()) {
-        tokio::select! {
-            _ = terminate.recv() => {},
-            _ = signal::ctrl_c() => {},
-        }
-        return;
-    }
-    let _ = signal::ctrl_c().await;
 }
 
 #[cfg(test)]

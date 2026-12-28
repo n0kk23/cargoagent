@@ -74,6 +74,8 @@ impl<P: Publisher> DeliveryQueue<P> {
         let checkpoint = checkpoint.map(Arc::new);
         let id = batch.id;
         loop {
+            // Capture broadcasts before appending so a concurrent removal cannot be missed.
+            let space_available = self.spool.space_available.notified();
             match self
                 .spool
                 .append(Arc::clone(&batch), checkpoint.clone())
@@ -87,7 +89,10 @@ impl<P: Publisher> DeliveryQueue<P> {
                     ) =>
                 {
                     tracing::warn!(batch_id = %id, %error, "Disk queue is full; waiting for space");
-                    sleep(REPLAY_INTERVAL).await;
+                    tokio::select! {
+                        () = space_available => {},
+                        () = sleep(REPLAY_INTERVAL) => {},
+                    }
                 }
                 Err(error) => return Err(error.into()),
             }
