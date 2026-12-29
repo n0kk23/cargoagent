@@ -56,7 +56,7 @@ spec:
         {{- range $name, $config := $sources }}
         {{- if $config.enabled }}
         - name: {{ if eq $name "tetragon" }}agent{{ else }}{{ $name }}{{ end }}
-          image: {{ required "image must reference a CargoWatch agent image" $.Values.image | quote }}
+          image: {{ default (printf "ghcr.io/n0kk23/cargoagent:%s" $.Chart.AppVersion) $.Values.image | quote }}
           args:
             - {{ printf "--endpoint=%s" (required "endpoint must point to the CargoWatch gRPC service" $.Values.endpoint) | quote }}
             {{- if ne $.Values.connectTimeoutSeconds nil }}

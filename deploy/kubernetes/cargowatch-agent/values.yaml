@@ -1,4 +1,4 @@
-# Agent image, including its tag or digest, in a registry reachable by workers.
+# Override the Distroless release image with a tag or digest reachable by workers.
 image: ""
 
 # Existing registry credential Secrets in the release namespace.

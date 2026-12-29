@@ -1,6 +1,6 @@
 apiVersion: v2
 name: cargowatch-agent
-description: CargoWatch node agent for Tetragon events
+description: Kubernetes security telemetry collector for CargoWatch
 type: application
 version: 0.1.0
 appVersion: "0.1.0"
