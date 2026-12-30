@@ -21,7 +21,10 @@ const DEFAULT_IMPORT_TIMEOUT_SECONDS: u64 = 25;
 const DEFAULT_CONNECT_TIMEOUT_SECONDS: u64 = 5;
 
 #[derive(Parser)]
-#[command(about = "Collect and deliver Kubernetes events to CargoWatch")]
+#[command(
+    about = "Collect and deliver Kubernetes events to CargoWatch",
+    version = concat!("v", env!("CARGO_PKG_VERSION"))
+)]
 pub(crate) struct Args {
     /// HTTPS address of the gRPC ingest service
     #[arg(long)]
