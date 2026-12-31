@@ -1,14 +1,15 @@
 use futures::StreamExt;
 use k8s_openapi::api::core::v1::{Event, ObjectReference};
-use kube::runtime::{WatchStreamExt, watcher};
+use kube::runtime::watcher;
 use kube::{Api, Client};
 use serde::Serialize;
-use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::WatchError;
 use crate::ingest::batch::{Batch, BatchError, Source};
 use crate::ingest::delivery::{DeliveryQueue, Publisher};
+use crate::kubernetes_watch;
+use crate::readiness::SourceReadiness;
 
 const EVENT_BATCH_NAMESPACE: Uuid = Uuid::from_u128(0xf5ce_16cd_b27e_4d70_9dbe_dcea_4970_17c7);
 
@@ -21,14 +22,12 @@ pub(super) async fn watch<P: Publisher>(
     client: Client,
     node: &str,
     queue: &DeliveryQueue<P>,
-    ready: &Notify,
+    ready: &SourceReadiness,
 ) -> Result<(), WatchError> {
-    let api = Api::<Event>::all(client);
     // Core Event field selectors include the source component but exclude the host.
     let config = watcher::Config::default().fields("involvedObject.kind=Pod,source=kubelet");
-    let stream = watcher(api, config).default_backoff();
+    let stream = kubernetes_watch::watch(client, Api::<Event>::all, config, ready);
     let mut stream = std::pin::pin!(stream);
-    let mut ready = Some(ready);
 
     while let Some(update) = stream.next().await {
         match update {
@@ -51,9 +50,6 @@ pub(super) async fn watch<P: Publisher>(
                 queue.write(batch, None).await?;
             }
             Ok(watcher::Event::InitDone) => {
-                if let Some(ready) = ready.take() {
-                    ready.notify_one();
-                }
                 tracing::info!(node, "kubelet image event watch synchronized");
             }
             Ok(watcher::Event::Init | watcher::Event::Delete(_)) => {}

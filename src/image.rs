@@ -5,14 +5,15 @@ use std::collections::HashMap;
 
 use futures::StreamExt;
 use k8s_openapi::api::core::v1::Pod;
-use kube::runtime::{WatchStreamExt, watcher};
+use kube::runtime::watcher;
 use kube::{Api, Client};
 use thiserror::Error;
-use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::ingest::batch::{Batch, BatchError, Source};
 use crate::ingest::delivery::{DeliveryQueue, Publisher, SendError};
+use crate::kubernetes_watch;
+use crate::readiness::SourceReadiness;
 
 const IMAGE_BATCH_NAMESPACE: Uuid = Uuid::from_u128(0xe915_a207_380b_4d18_b922_ac4c_b6ff_ad2c);
 
@@ -34,26 +35,17 @@ pub(crate) enum WatchError {
 
 pub(crate) async fn watch<P: Publisher>(
     node: &str,
-    watch_kubelet: bool,
     queue: &DeliveryQueue<P>,
-    ready: &Notify,
+    sources: &[SourceReadiness],
 ) -> Result<(), WatchError> {
     let client = Client::try_default().await?;
-    if !watch_kubelet {
-        return watch_pods(client, node, queue, ready).await;
-    }
-
-    let pods_ready = Notify::new();
-    let events_ready = Notify::new();
-    let report_ready = async {
-        tokio::join!(pods_ready.notified(), events_ready.notified());
-        ready.notify_one();
-        Ok(())
+    let Some(events_ready) = sources.get(1) else {
+        // The entry point always allocates a readiness slot for the Pod watch.
+        return watch_pods(client, node, queue, &sources[0]).await;
     };
     tokio::try_join!(
-        watch_pods(client.clone(), node, queue, &pods_ready),
-        Box::pin(kubelet::watch(client, node, queue, &events_ready)),
-        report_ready,
+        watch_pods(client.clone(), node, queue, &sources[0]),
+        Box::pin(kubelet::watch(client, node, queue, events_ready)),
     )?;
     Ok(())
 }
@@ -62,22 +54,17 @@ async fn watch_pods<P: Publisher>(
     client: Client,
     node: &str,
     queue: &DeliveryQueue<P>,
-    ready: &Notify,
+    ready: &SourceReadiness,
 ) -> Result<(), WatchError> {
-    let api = Api::<Pod>::all(client);
     let config = watcher::Config::default().fields(&format!("spec.nodeName={node}"));
-    let stream = watcher(api, config).default_backoff();
+    let stream = kubernetes_watch::watch(client, Api::<Pod>::all, config, ready);
     let mut stream = std::pin::pin!(stream);
     let mut snapshots = HashMap::new();
-    let mut ready = Some(ready);
 
     while let Some(event) = stream.next().await {
         match event {
             Ok(watcher::Event::Init) => snapshots.clear(),
             Ok(watcher::Event::InitDone) => {
-                if let Some(ready) = ready.take() {
-                    ready.notify_one();
-                }
                 tracing::info!(node, "Pod image watch synchronized");
             }
             Ok(watcher::Event::InitApply(pod) | watcher::Event::Apply(pod)) => {

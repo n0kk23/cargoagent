@@ -5,15 +5,16 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use futures::StreamExt;
 use jiff::Timestamp;
 use k8s_openapi::api::core::v1::Pod;
-use kube::runtime::{WatchStreamExt, watcher};
+use kube::runtime::watcher;
 use kube::{Api, Client};
 use serde::Serialize;
 use thiserror::Error;
-use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::ingest::batch::{Batch, BatchError, MAX_PAYLOAD_BYTES, Source};
 use crate::ingest::delivery::{DeliveryQueue, Publisher, SendError};
+use crate::kubernetes_watch;
+use crate::readiness::SourceReadiness;
 use pod::Finding;
 
 const BATCH_NAMESPACE: Uuid = Uuid::from_u128(0xc463_2164_a841_460d_90c2_fb13_9a44_1b0c);
@@ -105,16 +106,14 @@ impl<'a> Observation<'a> {
 pub(crate) async fn watch<P: Publisher>(
     node: &str,
     queue: &DeliveryQueue<P>,
-    ready: &Notify,
+    ready: &SourceReadiness,
 ) -> Result<(), WatchError> {
     let client = Client::try_default().await?;
-    let api = Api::<Pod>::all(client);
     let config = watcher::Config::default().fields(&format!("spec.nodeName={node}"));
-    let stream = watcher(api, config).default_backoff();
+    let stream = kubernetes_watch::watch(client, Api::<Pod>::all, config, ready);
     let mut stream = std::pin::pin!(stream);
     let mut snapshots = HashMap::new();
     let mut listing = None;
-    let mut ready = Some(ready);
 
     while let Some(event) = stream.next().await {
         match event {
@@ -123,9 +122,6 @@ pub(crate) async fn watch<P: Publisher>(
             Ok(watcher::Event::InitDone) => {
                 if let Some(listed) = listing.take() {
                     snapshots.retain(|uid, _| listed.contains(uid));
-                }
-                if let Some(ready) = ready.take() {
-                    ready.notify_one();
                 }
                 tracing::info!(node, "Pod security watch synchronized");
             }

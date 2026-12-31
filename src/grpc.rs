@@ -8,7 +8,7 @@ use prost::Message;
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use thiserror::Error;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::{error::Elapsed, timeout};
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use tonic::transport::{self, Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
@@ -21,6 +21,7 @@ use crate::ingest::batch::{Batch, Source};
 use crate::ingest::delivery::{
     DeliveryQueue, MAX_REPLAY_INTERVAL, Publisher, REPLAY_INTERVAL, Receipt,
 };
+use crate::readiness::all_ready;
 use crate::secret::Secret;
 
 #[expect(
@@ -263,6 +264,7 @@ impl GrpcPublisher {
         node_name: String,
         report_interval_seconds: i32,
         queue: &DeliveryQueue<Self>,
+        mut readiness: watch::Receiver<Vec<bool>>,
     ) {
         let mut request = proto::ReadyRequest {
             agent_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -276,6 +278,13 @@ impl GrpcPublisher {
         let mut retry_delay = REPLAY_INTERVAL;
         let reads_export = matches!(source, Source::Tetragon | Source::Hubble);
         loop {
+            if readiness
+                .wait_for(|sources| all_ready(sources))
+                .await
+                .is_err()
+            {
+                return;
+            }
             request.diagnostics =
                 match timeout(DIAGNOSTICS_TIMEOUT, queue.diagnostics(reads_export)).await {
                     Ok(Ok(snapshot)) => Some(proto::CollectorDiagnostics {
@@ -298,7 +307,12 @@ impl GrpcPublisher {
                     }
                 };
             let mut client = IngestClient::new(self.channel.clone());
-            let error = match timeout(ATTEMPT_TIMEOUT, client.ready(request.clone())).await {
+            let result = tokio::select! {
+                biased;
+                _ = readiness.wait_for(|sources| !all_ready(sources)) => continue,
+                result = timeout(ATTEMPT_TIMEOUT, client.ready(request.clone())) => result,
+            };
+            let error = match result {
                 Ok(Ok(_)) => {
                     retry_delay = REPLAY_INTERVAL;
                     tokio::time::sleep(report_interval).await;

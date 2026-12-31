@@ -5,7 +5,9 @@ mod grpc;
 mod hubble;
 mod image;
 mod ingest;
+mod kubernetes_watch;
 mod pod_security;
+mod readiness;
 mod secret;
 mod tetragon;
 mod webhook;
@@ -143,15 +145,34 @@ async fn run(args: Args, input: Input, endpoint: GrpcEndpoint) -> Result<(), Run
         Input::WatchPodImages(node) | Input::WatchPodSecurity(node) => node.clone(),
         _ => std::env::var("CARGOWATCH_NODE_NAME").unwrap_or_default(),
     };
+    let watch_count = match &input {
+        Input::WatchDeployments(namespaces) => namespaces.len(),
+        Input::WatchPodImages(_) if args.watch_kubelet_image_events => 2,
+        Input::WatchPodImages(_) | Input::WatchPodSecurity(_) => 1,
+        _ => 0,
+    };
+    let (sources, source_readiness) = readiness::channel(watch_count.max(1));
+    // Export and webhook collectors signal startup once. Kubernetes watches
+    // independently update their readiness as their connections change.
     let ready = Arc::new(Notify::new());
     let mut background = JoinSet::new();
     if let Some(source) = source {
         let ready = Arc::clone(&ready);
         let queue = Arc::clone(&queue);
+        let startup = sources[0].clone();
         background.spawn(async move {
-            ready.notified().await;
+            if watch_count == 0 {
+                ready.notified().await;
+                startup.set(true);
+            }
             publisher
-                .report_ready(source, node_name, args.report_interval_seconds, &queue)
+                .report_ready(
+                    source,
+                    node_name,
+                    args.report_interval_seconds,
+                    &queue,
+                    source_readiness,
+                )
                 .await;
         });
     }
@@ -174,18 +195,16 @@ async fn run(args: Args, input: Input, endpoint: GrpcEndpoint) -> Result<(), Run
         Input::Webhook(config) => webhook::serve(&config, queue, &ready)
             .await
             .map_err(RunError::from),
-        Input::WatchDeployments(namespaces) => deployment::watch(namespaces, &queue, &ready)
+        Input::WatchDeployments(namespaces) => deployment::watch(namespaces, &queue, &sources)
             .await
             .map_err(RunError::from),
         Input::Hubble(path) => hubble::collect(&path, &queue, &ready, status_interval)
             .await
             .map_err(RunError::from),
-        Input::WatchPodImages(node) => {
-            image::watch(&node, args.watch_kubelet_image_events, &queue, &ready)
-                .await
-                .map_err(RunError::from)
-        }
-        Input::WatchPodSecurity(node) => pod_security::watch(&node, &queue, &ready)
+        Input::WatchPodImages(node) => image::watch(&node, &queue, &sources)
+            .await
+            .map_err(RunError::from),
+        Input::WatchPodSecurity(node) => pod_security::watch(&node, &queue, &sources[0])
             .await
             .map_err(RunError::from),
         Input::Tetragon(path) => tetragon::collect(&path, &queue, &ready, status_interval)
