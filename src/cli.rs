@@ -26,6 +26,18 @@ const DEFAULT_CONNECT_TIMEOUT_SECONDS: u64 = 5;
     version = concat!("v", env!("CARGO_PKG_VERSION"))
 )]
 pub(crate) struct Args {
+    /// Check the selected input and local configuration, then exit
+    #[arg(long, requires = "expected_agent_id")]
+    pub(crate) check: bool,
+
+    /// Also check ingest mTLS and Kubernetes API access, where applicable
+    #[arg(long, requires = "check")]
+    pub(crate) check_network: bool,
+
+    /// Agent UUID from its server registration
+    #[arg(long, requires = "check")]
+    pub(crate) expected_agent_id: Option<Uuid>,
+
     /// HTTPS address of the gRPC ingest service
     #[arg(long)]
     pub(crate) endpoint: String,

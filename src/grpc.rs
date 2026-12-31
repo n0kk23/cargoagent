@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use prost::Message;
+use rustls::RootCertStore;
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 use thiserror::Error;
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::{error::Elapsed, timeout};
@@ -56,6 +58,12 @@ pub(crate) enum GrpcError {
         "agent certificate must contain exactly one canonical CargoWatch agent UUID in its URI SAN"
     )]
     InvalidAgentIdentity,
+    #[error("agent certificate is outside its validity period")]
+    AgentCertificateValidity,
+    #[error("agent certificate UUID {actual} does not match the expected UUID {expected}")]
+    AgentIdentityMismatch { expected: Uuid, actual: Uuid },
+    #[error("the ingest CA PEM contains no usable certificates")]
+    InvalidCa,
     #[error("CargoWatch denied agent access ({0:?})")]
     Access(Code),
     #[error("CargoWatch rejected the request ({0:?})")]
@@ -72,6 +80,8 @@ pub(crate) enum GrpcError {
     MissingReceipt,
     #[error("gRPC stream closed before accepting a batch")]
     ClosedRequestStream,
+    #[error("CargoWatch returned a receipt for a stream that sent no batches")]
+    UnexpectedCheckReceipt,
     #[error("gRPC receipt contains an invalid batch ID")]
     InvalidReceiptId(#[from] uuid::Error),
     #[error("gRPC receipt batch ID is not a canonical UUID")]
@@ -109,7 +119,7 @@ impl From<Status> for GrpcError {
     }
 }
 
-fn agent_identity(certificate: &[u8]) -> Result<Uuid, GrpcError> {
+fn agent_identity(certificate: &[u8], expected: Option<Uuid>) -> Result<Uuid, GrpcError> {
     let (_, pem) = parse_x509_pem(certificate).map_err(|_| GrpcError::InvalidAgentIdentity)?;
     if pem.label != "CERTIFICATE" {
         return Err(GrpcError::InvalidAgentIdentity);
@@ -137,14 +147,29 @@ fn agent_identity(certificate: &[u8]) -> Result<Uuid, GrpcError> {
     if uris.next().is_some() || id.is_nil() || id.to_string() != raw {
         return Err(GrpcError::InvalidAgentIdentity);
     }
+    if let Some(expected) = expected {
+        if id != expected {
+            return Err(GrpcError::AgentIdentityMismatch {
+                expected,
+                actual: id,
+            });
+        }
+        if !certificate.validity().is_valid() {
+            return Err(GrpcError::AgentCertificateValidity);
+        }
+    }
     Ok(id)
 }
 
 #[derive(Clone)]
 pub(crate) struct GrpcPublisher {
-    pub(crate) agent_id: Uuid,
     channel: Channel,
     stream: Arc<Mutex<Option<BatchStream>>>,
+}
+
+pub(crate) struct GrpcEndpoint {
+    pub(crate) agent_id: Uuid,
+    endpoint: Endpoint,
 }
 
 struct BatchStream {
@@ -166,17 +191,27 @@ impl BatchStream {
     }
 }
 
-impl GrpcPublisher {
+impl GrpcEndpoint {
     pub(crate) fn from_pem_files(
         address: String,
         ca: &Path,
         certificate: &Path,
         key: &Path,
         connect_timeout: Duration,
+        expected_agent_id: Option<Uuid>,
     ) -> Result<Self, GrpcError> {
         let ca = fs::read(ca).map_err(GrpcError::CaFile)?;
+        if expected_agent_id.is_some() {
+            let certificates = CertificateDer::pem_slice_iter(&ca)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| GrpcError::InvalidCa)?;
+            let (usable, _) = RootCertStore::empty().add_parsable_certificates(certificates);
+            if usable == 0 {
+                return Err(GrpcError::InvalidCa);
+            }
+        }
         let certificate = fs::read(certificate).map_err(GrpcError::CertificateFile)?;
-        let agent_id = agent_identity(&certificate)?;
+        let agent_id = agent_identity(&certificate, expected_agent_id)?;
         let key = Secret::new(fs::read(key).map_err(GrpcError::KeyFile)?);
         let tls = ClientTlsConfig::new()
             .ca_certificate(Certificate::from_pem(ca))
@@ -188,16 +223,40 @@ impl GrpcPublisher {
         }
         Ok(Self {
             agent_id,
-            // An RPC can time out while the shared lazy channel is still dialing
-            // an endpoint that disappeared during a rollout.
-            channel: endpoint
-                .connect_timeout(connect_timeout)
-                .tls_config(tls)?
-                .connect_lazy(),
-            stream: Arc::default(),
+            endpoint: endpoint.connect_timeout(connect_timeout).tls_config(tls)?,
         })
     }
 
+    pub(crate) fn publisher(self) -> GrpcPublisher {
+        GrpcPublisher {
+            // An RPC can time out while the shared lazy channel is still dialing
+            // an endpoint that disappeared during a rollout.
+            channel: self.endpoint.connect_lazy(),
+            stream: Arc::default(),
+        }
+    }
+
+    pub(crate) async fn check(&self) -> Result<(), GrpcError> {
+        timeout(ATTEMPT_TIMEOUT, async {
+            let channel = self.endpoint.connect().await?;
+            // CargoWatch authenticates the certificate before reading the first batch.
+            // An empty stream finishes without querying the registry or publishing.
+            let receipt = IngestClient::new(channel)
+                .stream(tokio_stream::empty::<proto::Batch>())
+                .await?
+                .into_inner()
+                .message()
+                .await?;
+            if receipt.is_some() {
+                return Err(GrpcError::UnexpectedCheckReceipt);
+            }
+            Ok(())
+        })
+        .await?
+    }
+}
+
+impl GrpcPublisher {
     pub(crate) async fn report_ready(
         &self,
         source: Source,
@@ -411,7 +470,7 @@ mod tests {
     #[test]
     fn test_rejects_an_invalid_agent_certificate() {
         assert!(matches!(
-            agent_identity(b"invalid"),
+            agent_identity(b"invalid", None),
             Err(GrpcError::InvalidAgentIdentity)
         ));
     }
@@ -431,7 +490,6 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let queue = DeliveryQueue::new(
             GrpcPublisher {
-                agent_id: Uuid::nil(),
                 channel: endpoint.connect_lazy(),
                 stream: Arc::default(),
             },
@@ -522,7 +580,6 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let queue = DeliveryQueue::new(
             GrpcPublisher {
-                agent_id: Uuid::nil(),
                 channel: endpoint.connect_lazy(),
                 stream: Arc::default(),
             },
@@ -592,7 +649,6 @@ mod tests {
                 .serve_with_incoming(TcpListenerStream::new(listener)),
         );
         let publisher = GrpcPublisher {
-            agent_id: Uuid::nil(),
             channel: endpoint.connect_lazy(),
             stream: Arc::default(),
         };

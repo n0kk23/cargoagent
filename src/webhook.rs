@@ -98,7 +98,7 @@ pub(crate) enum WebhookError {
     Server(#[from] io::Error),
 }
 
-fn tls_config(config: &WebhookConfig) -> Result<RustlsConfig, WebhookError> {
+pub(crate) fn tls_config(config: &WebhookConfig) -> Result<RustlsConfig, WebhookError> {
     let client_ca = fs::read(&config.client_ca).map_err(WebhookError::ClientCaFile)?;
     let mut roots = RootCertStore::empty();
     for root in CertificateDer::pem_slice_iter(&client_ca) {

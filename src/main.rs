@@ -1,3 +1,4 @@
+mod check;
 mod cli;
 mod deployment;
 mod grpc;
@@ -22,12 +23,14 @@ use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
 use cli::{Args, Input, InputError};
-use grpc::{GrpcError, GrpcPublisher};
+use grpc::{GrpcEndpoint, GrpcError};
 use ingest::delivery::{DeliveryError, DeliveryQueue};
 use ingest::spool::Spool;
 
 #[derive(Debug, Error)]
 enum RunError {
+    #[error(transparent)]
+    Check(#[from] check::CheckError),
     #[error(transparent)]
     Input(#[from] InputError),
     #[error(transparent)]
@@ -73,8 +76,20 @@ async fn main() -> ExitCode {
 
 async fn start(mut args: Args) -> Result<(), RunError> {
     let input = args.input()?;
+    let endpoint = GrpcEndpoint::from_pem_files(
+        args.endpoint.clone(),
+        &args.ca,
+        &args.cert,
+        &args.key,
+        Duration::from_secs(args.connect_timeout_seconds),
+        args.expected_agent_id,
+    )?;
+    if args.check {
+        check::run(&args, &input, &endpoint).await?;
+        return Ok(());
+    }
     if matches!(input, Input::File(_) | Input::Webhook(_)) {
-        return run(args, input).await;
+        return run(args, input, endpoint).await;
     }
 
     // Tokio waits for already started blocking writes when main exits.
@@ -85,7 +100,7 @@ async fn start(mut args: Args) -> Result<(), RunError> {
             tracing::info!("Stopping collector after shutdown signal");
             Ok(())
         }
-        result = run(args, input) => result,
+        result = run(args, input, endpoint) => result,
     }
 }
 
@@ -102,23 +117,17 @@ async fn shutdown_signal() -> io::Result<()> {
     signal::ctrl_c().await
 }
 
-async fn run(args: Args, input: Input) -> Result<(), RunError> {
-    let publisher = GrpcPublisher::from_pem_files(
-        args.endpoint.clone(),
-        &args.ca,
-        &args.cert,
-        &args.key,
-        Duration::from_secs(args.connect_timeout_seconds),
-    )?;
+async fn run(args: Args, input: Input, endpoint: GrpcEndpoint) -> Result<(), RunError> {
     let spool = Spool::open(
         args.spool_dir,
-        Path::new(&publisher.agent_id.to_string()).join(input.spool_name()),
+        Path::new(&endpoint.agent_id.to_string()).join(input.spool_name()),
         args.spool_max_bytes,
         args.spool_max_files,
         args.endpoint,
     )
     .await
     .map_err(RunError::Spool)?;
+    let publisher = endpoint.publisher();
     let source = input.collector_source();
     let queue = Arc::new(DeliveryQueue::new(publisher.clone(), spool));
     if let Input::File(batch) = input {

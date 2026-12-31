@@ -59,6 +59,44 @@ pub(super) struct QueueStatus {
 }
 
 impl Spool {
+    pub(crate) fn check_configuration(
+        root: &Path,
+        agent_id: Uuid,
+        source: &str,
+        max_bytes: u64,
+        max_files: usize,
+    ) -> io::Result<()> {
+        Self::validate_limits(max_bytes, max_files)?;
+        let root: PathBuf = root.components().collect();
+        let agent = root.join(agent_id.to_string());
+        let queue = agent.join(source);
+        // A fresh install can leave these directories for the collector to create.
+        for (path, private) in [(&root, false), (&agent, true), (&queue, true)] {
+            match fs::symlink_metadata(path) {
+                Ok(metadata) => validate_directory(&metadata, private)?,
+                Err(error) if error.kind() == ErrorKind::NotFound => break,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_limits(max_bytes: u64, max_files: usize) -> io::Result<()> {
+        if max_bytes < MAX_FILE_BYTES {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "disk queue limit must fit one maximum-size batch",
+            ));
+        }
+        if max_files == 0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "disk queue limit must allow at least one file",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn open(
         root: PathBuf,
         relative_path: PathBuf,
@@ -254,18 +292,7 @@ impl Queue {
         max_files: usize,
         destination: &str,
     ) -> io::Result<Self> {
-        if max_bytes < MAX_FILE_BYTES {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "disk queue limit must fit one maximum-size batch",
-            ));
-        }
-        if max_files == 0 {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "disk queue limit must allow at least one file",
-            ));
-        }
+        Spool::validate_limits(max_bytes, max_files)?;
         prepare_directory(&path, true)?;
         let lock_path = path.join(".lock");
         reject_non_regular_file(&lock_path)?;
@@ -573,7 +600,10 @@ fn prepare_directory(path: &Path, private: bool) -> io::Result<()> {
         }
         builder.create(path)?;
     }
-    let metadata = fs::symlink_metadata(path)?;
+    validate_directory(&fs::symlink_metadata(path)?, private)
+}
+
+fn validate_directory(metadata: &fs::Metadata, private: bool) -> io::Result<()> {
     if !metadata.is_dir() {
         return Err(invalid(
             "disk queue path must be a directory, not a symlink",
