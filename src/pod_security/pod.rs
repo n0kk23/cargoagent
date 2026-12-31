@@ -65,7 +65,13 @@ pub(super) fn findings(spec: &PodSpec) -> BTreeSet<Finding> {
         ),
     ] {
         for container in containers {
-            if privileged(container.security_context.as_ref()) {
+            if matches!(
+                container.security_context,
+                Some(SecurityContext {
+                    privileged: Some(true),
+                    ..
+                })
+            ) {
                 findings.insert(Finding {
                     field: Field::Privileged,
                     name: Some(container.name.clone()),
@@ -82,7 +88,13 @@ pub(super) fn findings(spec: &PodSpec) -> BTreeSet<Finding> {
             path: None,
             container_kind: Some(ContainerKind::Ephemeral),
         });
-        if privileged(container.security_context.as_ref()) {
+        if matches!(
+            container.security_context,
+            Some(SecurityContext {
+                privileged: Some(true),
+                ..
+            })
+        ) {
             findings.insert(Finding {
                 field: Field::Privileged,
                 name: Some(container.name.clone()),
@@ -92,8 +104,4 @@ pub(super) fn findings(spec: &PodSpec) -> BTreeSet<Finding> {
         }
     }
     findings
-}
-
-fn privileged(context: Option<&SecurityContext>) -> bool {
-    context.and_then(|context| context.privileged) == Some(true)
 }
