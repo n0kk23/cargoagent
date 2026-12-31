@@ -21,6 +21,18 @@ message ReadyRequest {
   Source source = 3;
   // The collector's configured interval between successful reports, in seconds.
   int32 report_interval_seconds = 4;
+  CollectorDiagnostics diagnostics = 5;
+}
+
+message CollectorDiagnostics {
+  int64 queue_bytes = 1;
+  int64 queue_batches = 2;
+  // Seconds since the later of the oldest pending batch and the last receipt.
+  // Absent for an empty queue or when the age is unavailable.
+  optional int64 unacknowledged_seconds = 3;
+  // Cumulative for this process, excluding events filtered by design.
+  // Present for collectors that read an event export.
+  optional int64 discarded_records = 4;
 }
 
 enum Source {

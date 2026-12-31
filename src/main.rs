@@ -138,10 +138,11 @@ async fn run(args: Args, input: Input) -> Result<(), RunError> {
     let mut background = JoinSet::new();
     if let Some(source) = source {
         let ready = Arc::clone(&ready);
+        let queue = Arc::clone(&queue);
         background.spawn(async move {
             ready.notified().await;
             publisher
-                .report_ready(source, node_name, args.report_interval_seconds)
+                .report_ready(source, node_name, args.report_interval_seconds, &queue)
                 .await;
         });
     }

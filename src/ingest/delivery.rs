@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use jiff::Timestamp;
 use thiserror::Error;
 use tokio::sync::Notify;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep};
@@ -71,10 +72,18 @@ enum Delivery<P> {
 pub(crate) struct DeliveryQueue<P> {
     publisher: P,
     pub(super) spool: Spool,
+    pub(super) discarded_export_records: AtomicU64,
     queued: Notify,
     retrying: AtomicBool,
     waiting_writers: AtomicUsize,
     wait_millis: AtomicU64,
+}
+
+pub(crate) struct QueueDiagnostics {
+    pub(crate) bytes: u64,
+    pub(crate) batches: usize,
+    pub(crate) unacknowledged: Option<Duration>,
+    pub(crate) discarded_records: Option<u64>,
 }
 
 struct SpaceWait<'a> {
@@ -96,11 +105,33 @@ impl<P: Publisher> DeliveryQueue<P> {
         Self {
             publisher,
             spool,
+            discarded_export_records: AtomicU64::new(0),
             queued: Notify::new(),
             retrying: AtomicBool::new(false),
             waiting_writers: AtomicUsize::new(0),
             wait_millis: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) async fn diagnostics(&self, reads_export: bool) -> io::Result<QueueDiagnostics> {
+        let status = self.spool.status().await?;
+        let unacknowledged = status.oldest_age.map(|oldest| {
+            status.last_acknowledged_at.map_or(oldest, |ack| {
+                let since_ack = Timestamp::now()
+                    .duration_since(ack)
+                    .as_secs()
+                    .max(0)
+                    .unsigned_abs();
+                oldest.min(Duration::from_secs(since_ack))
+            })
+        });
+        Ok(QueueDiagnostics {
+            bytes: status.bytes,
+            batches: status.files,
+            unacknowledged,
+            discarded_records: reads_export
+                .then(|| self.discarded_export_records.load(Ordering::Relaxed)),
+        })
     }
 
     pub(crate) async fn write<T>(

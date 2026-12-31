@@ -16,7 +16,9 @@ use x509_parser::extensions::GeneralName;
 use x509_parser::pem::parse_x509_pem;
 
 use crate::ingest::batch::{Batch, Source};
-use crate::ingest::delivery::{MAX_REPLAY_INTERVAL, Publisher, REPLAY_INTERVAL, Receipt};
+use crate::ingest::delivery::{
+    DeliveryQueue, MAX_REPLAY_INTERVAL, Publisher, REPLAY_INTERVAL, Receipt,
+};
 use crate::secret::Secret;
 
 #[expect(
@@ -31,6 +33,8 @@ mod proto {
 use proto::ingest_client::IngestClient;
 
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
+// A slow spool must leave the Ready RPC time to report contact on its own.
+const DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(1);
 // One outstanding batch. Read and validate its receipt before sending the next.
 const REQUEST_BUFFER_BATCHES: usize = 1;
 const AGENT_URI_PREFIX: &str = "urn:cargowatch:agent:";
@@ -199,17 +203,41 @@ impl GrpcPublisher {
         source: Source,
         node_name: String,
         report_interval_seconds: i32,
+        queue: &DeliveryQueue<Self>,
     ) {
-        let request = proto::ReadyRequest {
+        let mut request = proto::ReadyRequest {
             agent_version: env!("CARGO_PKG_VERSION").to_owned(),
             node_name,
             source: proto::Source::from(source).into(),
             report_interval_seconds,
+            diagnostics: None,
         };
         let report_interval =
             Duration::from_secs(u64::from(report_interval_seconds.unsigned_abs()));
         let mut retry_delay = REPLAY_INTERVAL;
+        let reads_export = matches!(source, Source::Tetragon | Source::Hubble);
         loop {
+            request.diagnostics =
+                match timeout(DIAGNOSTICS_TIMEOUT, queue.diagnostics(reads_export)).await {
+                    Ok(Ok(snapshot)) => Some(proto::CollectorDiagnostics {
+                        queue_bytes: i64::try_from(snapshot.bytes).unwrap_or(i64::MAX),
+                        queue_batches: i64::try_from(snapshot.batches).unwrap_or(i64::MAX),
+                        unacknowledged_seconds: snapshot
+                            .unacknowledged
+                            .map(|age| i64::try_from(age.as_secs()).unwrap_or(i64::MAX)),
+                        discarded_records: snapshot
+                            .discarded_records
+                            .map(|total| i64::try_from(total).unwrap_or(i64::MAX)),
+                    }),
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "Could not read queue diagnostics for Ready");
+                        None
+                    }
+                    Err(_) => {
+                        tracing::warn!("Timed out reading queue diagnostics for Ready");
+                        None
+                    }
+                };
             let mut client = IngestClient::new(self.channel.clone());
             let error = match timeout(ATTEMPT_TIMEOUT, client.ready(request.clone())).await {
                 Ok(Ok(_)) => {

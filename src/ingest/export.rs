@@ -3,6 +3,7 @@ use std::fs::Metadata;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,15 @@ struct SkipCounts {
 }
 
 impl SkipCounts {
+    fn discarded(&self) -> u64 {
+        self.invalid_json_or_type
+            + self.missing_fields
+            + self.invalid_fields
+            + self.projection_errors
+            + self.oversized
+            + self.partial_lines
+    }
+
     fn record(&mut self, reason: RecordSkip) {
         *match reason {
             RecordSkip::Filtered => &mut self.filtered,
@@ -130,6 +140,9 @@ pub(crate) async fn collect<P: Publisher>(
     };
 
     loop {
+        queue
+            .discarded_export_records
+            .store(export.skips.discarded(), Ordering::Relaxed);
         if last_report.elapsed() >= report_interval {
             export.skips.report(path);
             last_report = Instant::now();
