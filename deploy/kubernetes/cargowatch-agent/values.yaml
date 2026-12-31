@@ -17,6 +17,8 @@ connectTimeoutSeconds: null
 # Override the agent's default of 300 seconds between reports.
 reportIntervalSeconds: null
 
+# Set a collector's enabled value to false to omit its container.
+# When all four collectors are disabled, the chart omits the DaemonSet.
 hubble:
   # Enable after configuring the Cilium static exporter with cilium-hubble-values.yaml.
   enabled: false
@@ -44,7 +46,7 @@ spoolDirectory: /var/lib/cargowatch-agent/spool
 # Maximum queued batch bytes per collector. Null uses the agent's default of 512 MiB.
 spoolMaxBytes: null
 
-# Further restrict scheduling to the nodes where Tetragon collection is enabled.
+# Further restrict scheduling to the nodes where collection is enabled.
 nodeSelector: {}
 tolerations: []
 resources: {}

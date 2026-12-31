@@ -1,8 +1,6 @@
 {{- $sources := dict "tetragon" .Values.tetragon "hubble" .Values.hubble "images" .Values.imageObservations "pod-security" .Values.podSecurity }}
 {{- $podWatch := or .Values.imageObservations.enabled .Values.podSecurity.enabled }}
-{{- if not (or .Values.tetragon.enabled .Values.hubble.enabled $podWatch) }}
-{{- fail "enable at least one event source" }}
-{{- end }}
+{{- if or .Values.tetragon.enabled .Values.hubble.enabled $podWatch }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -159,3 +157,4 @@ spec:
                 path: tls.crt
               - key: tls.key
                 path: tls.key
+{{- end }}

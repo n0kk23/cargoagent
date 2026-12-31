@@ -6,6 +6,19 @@
       "type": ["integer", "null"],
       "minimum": 1
     },
+    "hubble": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    },
+    "imageObservations": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "kubeletEvents": { "type": "boolean" }
+      }
+    },
     "imagePullSecrets": {
       "type": "array",
       "items": {
@@ -16,6 +29,12 @@
         }
       }
     },
+    "podSecurity": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    },
     "reportIntervalSeconds": {
       "type": ["integer", "null"],
       "minimum": 1
@@ -23,6 +42,12 @@
     "spoolMaxBytes": {
       "type": ["integer", "null"],
       "minimum": 900006
+    },
+    "tetragon": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
     }
   }
 }
